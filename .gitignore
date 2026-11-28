@@ -1,0 +1,3 @@
+node_modules/
+tasks.sqlite
+tasks.sqlite-*
