@@ -23,6 +23,11 @@ function sendJson(response: ServerResponse, status: number, body: unknown) {
   response.end(JSON.stringify(body));
 }
 
+function sendMethodNotAllowed(response: ServerResponse, allow: string) {
+  response.setHeader("Allow", allow);
+  sendJson(response, 405, { error: "Method not allowed" });
+}
+
 function sendTask(response: ServerResponse, task: Record<string, unknown> | undefined) {
   if (task) {
     sendJson(response, 200, task);
@@ -136,7 +141,7 @@ export function createTaskServer(database: DatabaseSync) {
     try {
       const target = request.url ?? "";
       const path = target.split("?", 1)[0];
-      if (request.method === "GET" && path === "/tasks") {
+      if ((request.method === "GET" || request.method === "HEAD") && path === "/tasks") {
         const query = new URLSearchParams(target.slice(path.length + 1));
         const status = query.get("status");
         if (status !== null && !isTaskStatus(status)) {
@@ -169,6 +174,10 @@ export function createTaskServer(database: DatabaseSync) {
         sendJson(response, 201, task);
         return;
       }
+      if (path === "/tasks") {
+        sendMethodNotAllowed(response, "GET, HEAD, POST");
+        return;
+      }
 
       const taskPath = /^\/tasks\/([1-9]\d*)$/.exec(path);
       if (!taskPath) {
@@ -183,6 +192,7 @@ export function createTaskServer(database: DatabaseSync) {
       }
 
       switch (request.method) {
+        case "HEAD":
         case "GET":
           sendTask(response, findTask.get(id));
           return;
@@ -224,7 +234,7 @@ export function createTaskServer(database: DatabaseSync) {
           response.end();
           return;
         default:
-          sendJson(response, 404, { error: "Route not found" });
+          sendMethodNotAllowed(response, "GET, HEAD, PUT, PATCH, DELETE");
       }
     } catch (error) {
       if (!response.destroyed) {

@@ -172,3 +172,31 @@ test("DELETE /tasks/{id} removes only the requested task and returns an empty 20
   assert.equal(missing.status, 404);
   assert.deepEqual(await missing.json(), { error: "Task not found" });
 });
+
+test("Task routes support HEAD and return 405 with Allow for unsupported methods", async (t) => {
+  const { database, tasksUrl } = await startTestServer(t);
+  const id = addTask(database, "Buy milk");
+  const taskUrl = `${tasksUrl}/${id}`;
+
+  for (const url of [tasksUrl, taskUrl]) {
+    const head = await fetch(url, { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get("content-type"), "application/json");
+    assert.equal(await head.text(), "");
+  }
+
+  const collection = await fetch(tasksUrl, { method: "PUT" });
+  assert.equal(collection.status, 405);
+  assert.equal(collection.headers.get("allow"), "GET, HEAD, POST");
+  assert.deepEqual(await collection.json(), { error: "Method not allowed" });
+
+  const item = await fetch(taskUrl, { method: "POST" });
+  assert.equal(item.status, 405);
+  assert.equal(item.headers.get("allow"), "GET, HEAD, PUT, PATCH, DELETE");
+  assert.deepEqual(await item.json(), { error: "Method not allowed" });
+
+  const unknown = await fetch(new URL("/unknown", tasksUrl), { method: "POST" });
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.headers.get("allow"), null);
+  assert.deepEqual(await unknown.json(), { error: "Route not found" });
+});
