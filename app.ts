@@ -31,7 +31,7 @@ function sendTask(response: ServerResponse, task: Record<string, unknown> | unde
   }
 }
 
-async function readTaskInput(request: IncomingMessage, response: ServerResponse) {
+async function readTaskChanges(request: IncomingMessage, response: ServerResponse) {
   const contentType = request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
   if (contentType !== "application/json") {
     sendJson(response, 415, { error: "Send the task as application/json" });
@@ -64,21 +64,38 @@ async function readTaskInput(request: IncomingMessage, response: ServerResponse)
     return;
   }
 
-  const { title, description = null, status = "todo" } = body as Record<string, unknown>;
-  if (typeof title !== "string" || title.trim() === "") {
-    sendJson(response, 422, { error: "Title is required and must be non-empty text" });
+  const { title, description, status } = body as Record<string, unknown>;
+  if (title !== undefined && (typeof title !== "string" || title.trim() === "")) {
+    sendJson(response, 422, { error: "Title must be non-empty text" });
     return;
   }
-  if (description !== null && typeof description !== "string") {
+  if (description !== undefined && description !== null && typeof description !== "string") {
     sendJson(response, 422, { error: "Description must be text or null" });
     return;
   }
-  if (!isTaskStatus(status)) {
+  if (status !== undefined && !isTaskStatus(status)) {
     sendJson(response, 422, invalidStatus);
     return;
   }
 
-  return { title: title.trim(), description, status };
+  return { title: title?.trim(), description, status };
+}
+
+async function readTaskReplacement(request: IncomingMessage, response: ServerResponse) {
+  const changes = await readTaskChanges(request, response);
+  if (!changes) {
+    return;
+  }
+  if (changes.title === undefined) {
+    sendJson(response, 422, { error: "Title is required and must be non-empty text" });
+    return;
+  }
+
+  return {
+    title: changes.title,
+    description: changes.description ?? null,
+    status: changes.status ?? "todo",
+  };
 }
 
 export function createTaskServer(database: DatabaseSync) {
@@ -103,6 +120,14 @@ export function createTaskServer(database: DatabaseSync) {
     UPDATE tasks
     SET title = ?, description = ?, status = ?
     WHERE id = ?
+    RETURNING id, title, description, status, created_at
+  `);
+  const patchTask = database.prepare(`
+    UPDATE tasks
+    SET title = COALESCE($title, title),
+        description = CASE WHEN $setDescription THEN $description ELSE description END,
+        status = COALESCE($status, status)
+    WHERE id = $id
     RETURNING id, title, description, status, created_at
   `);
   const deleteTask = database.prepare("DELETE FROM tasks WHERE id = ?");
@@ -131,7 +156,7 @@ export function createTaskServer(database: DatabaseSync) {
         return;
       }
       if (request.method === "POST" && path === "/tasks") {
-        const input = await readTaskInput(request, response);
+        const input = await readTaskReplacement(request, response);
         if (!input) {
           return;
         }
@@ -162,11 +187,32 @@ export function createTaskServer(database: DatabaseSync) {
           sendTask(response, findTask.get(id));
           return;
         case "PUT": {
-          const input = await readTaskInput(request, response);
+          const input = await readTaskReplacement(request, response);
           if (input) {
             const task = updateTask.get(input.title, input.description, input.status, id);
             sendTask(response, task);
           }
+          return;
+        }
+        case "PATCH": {
+          const changes = await readTaskChanges(request, response);
+          if (!changes) {
+            return;
+          }
+          const { title, description, status } = changes;
+          if (title === undefined && description === undefined && status === undefined) {
+            sendJson(response, 422, { error: "Provide at least one of title, description, or status" });
+            return;
+          }
+
+          const task = patchTask.get({
+            $id: id,
+            $title: title ?? null,
+            $description: description ?? null,
+            $setDescription: description === undefined ? 0 : 1,
+            $status: status ?? null,
+          });
+          sendTask(response, task);
           return;
         }
         case "DELETE":

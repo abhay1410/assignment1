@@ -34,14 +34,14 @@ async function startTestServer(t: TestContext) {
   return { database, tasksUrl: `http://127.0.0.1:${address.port}/tasks` };
 }
 
-function addTask(database: DatabaseSync, title: string, status = "todo") {
+function addTask(database: DatabaseSync, title: string, status = "todo", description: string | null = null) {
   const { lastInsertRowid } = database
-    .prepare("INSERT INTO tasks (title, status) VALUES (?, ?)")
-    .run(title, status);
+    .prepare("INSERT INTO tasks (title, status, description) VALUES (?, ?, ?)")
+    .run(title, status, description);
   return Number(lastInsertRowid);
 }
 
-function sendTask(url: string, method: "POST" | "PUT", body: object) {
+function sendTask(url: string, method: "POST" | "PUT" | "PATCH", body: object) {
   return fetch(url, {
     method,
     headers: { "Content-Type": "application/json" },
@@ -121,6 +121,40 @@ test("PUT /tasks/{id} saves changes and preserves the task's ID and creation tim
   assert.equal(database.prepare("SELECT status FROM tasks WHERE id = ?").get(id)?.status, "done");
 
   const missing = await sendTask(`${tasksUrl}/${id + 1}`, "PUT", update);
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { error: "Task not found" });
+});
+
+test("PATCH /tasks/{id} changes supplied fields and can clear the description", async (t) => {
+  const { database, tasksUrl } = await startTestServer(t);
+  const id = addTask(database, "Buy milk", "todo", "Two cartons");
+  const original = database.prepare("SELECT created_at FROM tasks WHERE id = ?").get(id);
+  const url = `${tasksUrl}/${id}`;
+  const response = await sendTask(url, "PATCH", { status: "done" });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    id,
+    title: "Buy milk",
+    description: "Two cartons",
+    status: "done",
+    created_at: original?.created_at,
+  });
+
+  const cleared = await sendTask(url, "PATCH", { title: "Buy oat milk", description: null });
+  assert.equal(cleared.status, 200);
+  const updated = await cleared.json();
+  assert.equal(updated.title, "Buy oat milk");
+  assert.equal(updated.description, null);
+  assert.equal(updated.status, "done");
+
+  for (const input of [{}, { title: " " }, { description: 3 }, { status: "later" }]) {
+    const invalid = await sendTask(url, "PATCH", input);
+    assert.equal(invalid.status, 422);
+    assert.ok((await invalid.json()).error);
+  }
+  assert.equal(database.prepare("SELECT status FROM tasks WHERE id = ?").get(id)?.status, "done");
+
+  const missing = await sendTask(`${tasksUrl}/${id + 1}`, "PATCH", { status: "done" });
   assert.equal(missing.status, 404);
   assert.deepEqual(await missing.json(), { error: "Task not found" });
 });
