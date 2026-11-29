@@ -49,6 +49,31 @@ function sendTask(url: string, method: "POST" | "PUT" | "PATCH", body: object) {
   });
 }
 
+test("GET / and its assets serve the task tracker on the API origin", async (t) => {
+  const { tasksUrl } = await startTestServer(t);
+  const pageUrl = new URL("/", tasksUrl);
+  const page = await fetch(pageUrl);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get("content-type") ?? "", /^text\/html\b/);
+  const html = await page.text();
+  assert.match(html, /<form id="task-form"/);
+
+  for (const [asset, type, reference] of [
+    ["/styles.css", /^text\/css\b/, /href="\/styles\.css"/],
+    ["/tracker.js", /^text\/javascript\b/, /src="\/tracker\.js"/],
+  ] as const) {
+    assert.match(html, reference);
+    const response = await fetch(new URL(asset, pageUrl));
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", type);
+    assert.ok((await response.text()).length > 0);
+  }
+
+  const head = await fetch(pageUrl, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+});
+
 test("POST /tasks creates a task and rejects a missing title", async (t) => {
   const { database, tasksUrl } = await startTestServer(t);
   const response = await sendTask(tasksUrl, "POST", { title: "Buy milk" });

@@ -1,9 +1,15 @@
+import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 
 const maxBodyBytes = 64 * 1024;
 const taskNotFound = { error: "Task not found" };
 const invalidStatus = { error: "Status must be todo, in_progress, or done" };
+const frontendFiles = new Map([
+  ["/", { file: "index.html", contentType: "text/html; charset=utf-8" }],
+  ["/styles.css", { file: "styles.css", contentType: "text/css; charset=utf-8" }],
+  ["/tracker.js", { file: "tracker.js", contentType: "text/javascript; charset=utf-8" }],
+]);
 
 function isTaskStatus(value: unknown): value is "todo" | "in_progress" | "done" {
   return value === "todo" || value === "in_progress" || value === "done";
@@ -141,6 +147,20 @@ export function createTaskServer(database: DatabaseSync) {
     try {
       const target = request.url ?? "";
       const path = target.split("?", 1)[0];
+      const frontend = frontendFiles.get(path);
+      if (frontend) {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+
+        const content = await readFile(new URL(`./public/${frontend.file}`, import.meta.url));
+        response.setHeader("Content-Type", frontend.contentType);
+        response.setHeader("Content-Length", content.length);
+        response.end(request.method === "HEAD" ? undefined : content);
+        return;
+      }
+
       if ((request.method === "GET" || request.method === "HEAD") && path === "/tasks") {
         const query = new URLSearchParams(target.slice(path.length + 1));
         const status = query.get("status");

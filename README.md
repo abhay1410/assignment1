@@ -1,15 +1,26 @@
-# Personal Task Tracker API
+# Personal Task Tracker
 
-A local REST API for saving and managing personal tasks. It uses TypeScript, Node.js, and SQLite.
+A web app and REST API for saving and managing personal tasks. It uses TypeScript, Node.js, and SQLite on the server and plain HTML, CSS, and JavaScript in the browser.
 
 ## Run it locally
 
-Use Node.js 24 or newer. From the project directory, run `npm start`. The API listens at `http://127.0.0.1:8000` and creates `tasks.sqlite` on first start. Saved tasks stay in that file across restarts.
+Use Node.js 24 or newer. From the project directory, run:
+
+```powershell
+npm start
+```
+
+Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in your browser. Add a task with a title and an optional description. Use the buttons to mark a task done, delete it, or filter the list by status. The page updates without reloading.
+
+The app creates `tasks.sqlite` on first start and stores your tasks there across restarts.
+
+![Task Tracker with the new-task form, status filters, and four example tasks](docs/task-tracker.png)
 
 ## Endpoints
 
 | Method | Path | Result |
 | --- | --- | --- |
+| `GET` | `/` | Open the task tracker web page. |
 | `POST` | `/tasks` | Create a task. Returns `201` with the new task and its address in `Location`. |
 | `GET` | `/tasks` | List tasks in ID order. Returns `200` with an array. |
 | `GET` | `/tasks/{id}` | Read one task. Returns `200` with the task. |
