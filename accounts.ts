@@ -45,3 +45,30 @@ export function createAccountStore(database: DatabaseSync) {
     },
   };
 }
+
+export function createLoginRateLimiter() {
+  const windowMs = 60_000;
+  const maxAttempts = 5;
+  const attemptsByIp = new Map<string, number[]>();
+  let nextCleanup = 0;
+
+  return (ip: string, now = performance.now()) => {
+    const cutoff = now - windowMs;
+    if (now >= nextCleanup) {
+      for (const [address, attempts] of attemptsByIp) {
+        if (attempts[attempts.length - 1] <= cutoff) {
+          attemptsByIp.delete(address);
+        }
+      }
+      nextCleanup = now + windowMs;
+    }
+
+    const recent = (attemptsByIp.get(ip) ?? []).filter((attempt) => attempt > cutoff);
+    if (recent.length >= maxAttempts) {
+      return Math.ceil((recent[0] + windowMs - now) / 1000);
+    }
+    recent.push(now);
+    attemptsByIp.set(ip, recent);
+    return 0;
+  };
+}

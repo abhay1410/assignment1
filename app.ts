@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
-import { createAccountStore, loginInput, signupInput } from "./accounts.ts";
+import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import { runTaskTransaction } from "./database.ts";
 import { createSessionStore } from "./sessions.ts";
 import {
@@ -194,6 +194,7 @@ async function sendParsedTask(
 
 export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser, secureCookies = false) {
   const accounts = createAccountStore(database);
+  const loginRetryAfter = createLoginRateLimiter();
   const sessions = createSessionStore(database, secureCookies);
   const drafts = createSmartAddDraftStore();
   const listTasks = database.prepare(`
@@ -246,6 +247,14 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
         if (request.method !== "POST") {
           sendMethodNotAllowed(response, "POST");
           return;
+        }
+        if (path === "/auth/login") {
+          const retryAfter = loginRetryAfter(request.socket.remoteAddress ?? "unknown");
+          if (retryAfter > 0) {
+            response.setHeader("Retry-After", retryAfter);
+            sendJson(response, 429, { error: "Too many login attempts. Try again shortly." });
+            return;
+          }
         }
         const body = await readJsonObject(request, response);
         if (!body) {

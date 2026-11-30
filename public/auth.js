@@ -25,7 +25,10 @@ form.addEventListener("submit", async (event) => {
     });
     if (!response.ok) {
       const reply = await response.json().catch(() => null);
-      errorMessage.textContent = reply?.error ?? `The server returned HTTP ${response.status}.`;
+      const retryAfter = Number(response.headers.get("Retry-After"));
+      errorMessage.textContent = response.status === 429 && retryAfter > 0
+        ? `Too many login attempts. Wait ${retryAfter}s and try again.`
+        : reply?.error ?? `The server returned HTTP ${response.status}.`;
       errorMessage.hidden = false;
       return;
     }

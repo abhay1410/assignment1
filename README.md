@@ -35,6 +35,8 @@ The cookie uses `HttpOnly` to keep it out of browser scripts and `SameSite=Lax` 
 
 Wrong passwords and unknown emails both return `401` with `Invalid email or password.` Login performs a bcrypt comparison in either case so looking up an unknown account does comparable work.
 
+Each IP address can make five login attempts per minute. Further attempts receive `429 Too Many Requests` and a `Retry-After` header with the time to wait in seconds.
+
 Use the port printed when the server starts. In PowerShell, `-SessionVariable` saves the cookie so `-WebSession` can send it with the next request.
 
 ```powershell

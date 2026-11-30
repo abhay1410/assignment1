@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { compare } from "bcryptjs";
+import { createLoginRateLimiter } from "../accounts.ts";
 import { createTaskServer } from "../app.ts";
 import { openTaskDatabase } from "../database.ts";
 import type { TaskParser } from "../smart-add.ts";
@@ -218,6 +219,43 @@ test("Login failures match, a fresh login rotates the session, and logout revoke
   const revoked = await fetch(meUrl, { headers });
   assert.equal(revoked.status, 401);
   await revoked.body?.cancel();
+});
+
+test("The login rate limit is separate for each IP and expires after a minute", () => {
+  const retryAfter = createLoginRateLimiter();
+  for (let i = 0; i < 5; i++) {
+    assert.equal(retryAfter("127.0.0.1", i), 0);
+  }
+  assert.equal(retryAfter("127.0.0.1", 59_000), 1);
+  assert.equal(retryAfter("127.0.0.2", 59_000), 0);
+  assert.equal(retryAfter("127.0.0.1", 60_000), 0);
+});
+
+test("POST /auth/login returns 429 after five attempts and includes Retry-After", async (t) => {
+  const { database, tasksUrl } = await startTestServer(t);
+  const loginUrl = new URL("/auth/login", tasksUrl).href;
+  const credentials = { email: "learner@example.com", password: "test-only-password" };
+  const signup = await sendTask(new URL("/auth/signup", tasksUrl).href, "POST", credentials);
+  assert.equal(signup.status, 201);
+  await signup.json();
+
+  for (let i = 0; i < 5; i++) {
+    const failure = await sendTask(loginUrl, "POST", { ...credentials, password: "wrong-password" });
+    assert.equal(failure.status, 401);
+    await failure.json();
+  }
+
+  const blocked = await fetch(loginUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": "192.0.2.1" },
+    body: JSON.stringify(credentials),
+  });
+  assert.equal(blocked.status, 429);
+  const retryAfter = Number(blocked.headers.get("retry-after"));
+  assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= 60);
+  assert.equal(blocked.headers.get("set-cookie"), null);
+  assert.match((await blocked.json()).error, /Too many login attempts/);
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sessions").get()?.count, 0);
 });
 
 test("Browser routes show the sign-in pages or the private tracker based on the session", async (t) => {
