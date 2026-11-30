@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
-import { createAccountStore, signupInput } from "./accounts.ts";
+import { createAccountStore, loginInput, signupInput } from "./accounts.ts";
 import { runTaskTransaction } from "./database.ts";
+import { createSessionStore } from "./sessions.ts";
 import {
   createSmartAddDraftStore,
   omitRepeatedDescription,
@@ -15,6 +16,8 @@ import {
 const maxBodyBytes = 64 * 1024;
 const taskNotFound = { error: "Task not found" };
 const invalidStatus = { error: "Status must be todo, in_progress, or done" };
+const invalidLogin = { error: "Invalid email or password." };
+const loginRequired = { error: "Sign in to continue." };
 const frontendFiles = new Map([
   ["/", { file: "index.html", contentType: "text/html; charset=utf-8" }],
   ["/styles.css", { file: "styles.css", contentType: "text/css; charset=utf-8" }],
@@ -185,8 +188,9 @@ async function sendParsedTask(
   sendJson(response, 200, cleaned);
 }
 
-export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser) {
+export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser, secureCookies = false) {
   const accounts = createAccountStore(database);
+  const sessions = createSessionStore(database, secureCookies);
   const drafts = createSmartAddDraftStore();
   const listTasks = database.prepare(`
     SELECT id, title, description, status, created_at, ai_generated
@@ -233,16 +237,28 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser)
     try {
       const target = request.url ?? "";
       const path = target.split("?", 1)[0];
-      if (path === "/auth/signup") {
+      if (path === "/auth/signup" || path === "/auth/login") {
+        response.setHeader("Cache-Control", "no-store");
         if (request.method !== "POST") {
           sendMethodNotAllowed(response, "POST");
           return;
         }
-        response.setHeader("Cache-Control", "no-store");
         const body = await readJsonObject(request, response);
         if (!body) {
           return;
         }
+        if (path === "/auth/login") {
+          const input = loginInput.safeParse(body);
+          const user = input.success ? await accounts.login(input.data.email, input.data.password) : undefined;
+          if (!user) {
+            sendJson(response, 401, invalidLogin);
+            return;
+          }
+          sessions.start(request, response, user.id);
+          sendJson(response, 200, user);
+          return;
+        }
+
         const input = signupInput.safeParse(body);
         if (!input.success) {
           sendJson(response, 422, { error: "Use a valid email and a password of at least 8 characters and no more than 72 UTF-8 bytes." });
@@ -255,6 +271,34 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser)
           return;
         }
         sendJson(response, 201, user);
+        return;
+      }
+      if (path === "/auth/me") {
+        response.setHeader("Cache-Control", "no-store");
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+        const user = sessions.currentUser(request);
+        if (!user) {
+          sendJson(response, 401, loginRequired);
+          return;
+        }
+        sendJson(response, 200, user);
+        return;
+      }
+      if (path === "/auth/logout") {
+        response.setHeader("Cache-Control", "no-store");
+        if (request.method !== "POST") {
+          sendMethodNotAllowed(response, "POST");
+          return;
+        }
+        if (!sessions.end(request, response)) {
+          sendJson(response, 401, loginRequired);
+          return;
+        }
+        response.statusCode = 204;
+        response.end();
         return;
       }
       const frontend = frontendFiles.get(path);

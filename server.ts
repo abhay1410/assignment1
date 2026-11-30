@@ -11,7 +11,7 @@ if (existsSync(envFile)) {
 
 const databasePath = process.env.TASKS_DB_PATH ?? new URL("./tasks.sqlite", import.meta.url);
 const database = openTaskDatabase(databasePath);
-const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_API_KEY));
+const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_API_KEY), process.env.COOKIE_SECURE === "1");
 server.once("close", () => database.close());
 
 const port = Number(process.env.PORT ?? 8000);

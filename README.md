@@ -27,6 +27,23 @@ The app creates `tasks.sqlite` on first start and stores your tasks there across
 
 An email already in use returns `409`. Invalid signup fields return `422`.
 
+## Log in and check your session
+
+`POST /auth/login` checks the password with bcrypt and returns `200` with the signed-in account. The `Set-Cookie` response header contains a random session ID. SQLite records its hash, the account ID, and a 24-hour expiry. The browser sends the cookie back on eligible requests. Use `GET /auth/me` to check which account is signed in and `POST /auth/logout` to revoke the session.
+
+The cookie uses `HttpOnly` to keep it out of browser scripts and `SameSite=Lax` to restrict it on cross-site requests. Set `COOKIE_SECURE=1` when serving the app over HTTPS so the browser sends the cookie only over a secure connection. Leave this setting unset for local HTTP.
+
+Wrong passwords and unknown emails both return `401` with `Invalid email or password.` Login performs a bcrypt comparison in either case so looking up an unknown account does comparable work.
+
+Use the port printed when the server starts. In PowerShell, `-SessionVariable` saves the cookie so `-WebSession` can send it with the next request.
+
+```powershell
+$api = 'http://127.0.0.1:8000'
+$credentials = '{"email":"learner@example.com","password":"learning-only-passphrase"}'
+Invoke-RestMethod -Method Post -Uri "$api/auth/login" -ContentType 'application/json' -Body $credentials -SessionVariable trackerSession
+Invoke-RestMethod -Uri "$api/auth/me" -WebSession $trackerSession
+```
+
 ## Smart Add
 
 Create a Groq API key in the [Groq console](https://console.groq.com/). In the project folder, create a file named `.env` next to `package.json` and add this line with your own key:
@@ -55,6 +72,9 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | --- | --- | --- |
 | `GET` | `/` | Open the task tracker web page. |
 | `POST` | `/auth/signup` | Create an account. Returns `201` with public account fields. |
+| `POST` | `/auth/login` | Sign in. Returns `200` with the account and sets a session cookie. |
+| `GET`, `HEAD` | `/auth/me` | Check which account is signed in. Returns `401` without an active session. |
+| `POST` | `/auth/logout` | End an active session and clear its cookie. Returns `204`. |
 | `POST` | `/tasks` | Create a task. Returns `201` with the new task and its address in `Location`. |
 | `POST` | `/tasks/parse` | Send `{text}` and get a suggested `{title, description}`. Add `?multiple=true` to get `{tasks: [...]}`. |
 | `GET` | `/tasks` | List tasks in ID order. Returns `200` with an array. |

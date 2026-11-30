@@ -1,13 +1,23 @@
-import { hash, truncates } from "bcryptjs";
+import { randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { compare, hash, truncates } from "bcryptjs";
 import { z } from "zod";
 
+const accountEmail = z.string().trim().toLowerCase().max(254).pipe(z.email());
+
 export const signupInput = z.object({
-  email: z.string().trim().toLowerCase().max(254).pipe(z.email()),
+  email: accountEmail,
   password: z.string().refine((password) => [...password].length >= 8 && !truncates(password)),
 });
 
+export const loginInput = z.object({
+  email: accountEmail,
+  password: z.string().min(1).refine((password) => !truncates(password)),
+});
+
 const bcryptCost = 12;
+// A missing account still goes through a bcrypt comparison.
+const dummyPasswordHash = hash(randomBytes(32).toString("hex"), bcryptCost);
 
 export function createAccountStore(database: DatabaseSync) {
   const insertUser = database.prepare(`
@@ -16,11 +26,22 @@ export function createAccountStore(database: DatabaseSync) {
     ON CONFLICT(email) DO NOTHING
     RETURNING id, email, created_at
   `);
+  const findUser = database.prepare("SELECT id, email, password_hash, created_at FROM users WHERE email = ?");
 
   return {
     async signup(email: string, password: string) {
       const passwordHash = await hash(password, bcryptCost);
       return insertUser.get(email, passwordHash);
+    },
+    async login(email: string, password: string) {
+      const user = findUser.get(email);
+      const fallbackHash = await dummyPasswordHash;
+      const hashToCompare = typeof user?.password_hash === "string" ? user.password_hash : fallbackHash;
+      const matches = await compare(password, hashToCompare);
+      if (!matches || !user || typeof user.id !== "number") {
+        return;
+      }
+      return { id: user.id, email: user.email, created_at: user.created_at };
     },
   };
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,8 +11,8 @@ import { createTaskServer } from "../app.ts";
 import { openTaskDatabase } from "../database.ts";
 import type { TaskParser } from "../smart-add.ts";
 
-async function startTestServer(t: TestContext, parseTask?: TaskParser, database = openTaskDatabase(":memory:")) {
-  const server = createTaskServer(database, parseTask);
+async function startTestServer(t: TestContext, parseTask?: TaskParser, database = openTaskDatabase(":memory:"), secureCookies = false) {
+  const server = createTaskServer(database, parseTask, secureCookies);
   t.after(async () => {
     try {
       if (server.listening) {
@@ -45,10 +46,14 @@ function addTask(database: DatabaseSync, title: string, status = "todo", descrip
   return Number(lastInsertRowid);
 }
 
-function sendTask(url: string, method: "POST" | "PUT" | "PATCH", body: object) {
+function sendTask(url: string, method: "POST" | "PUT" | "PATCH", body: object, cookie?: string) {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (cookie) {
+    headers.set("Cookie", cookie);
+  }
   return fetch(url, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
 }
@@ -91,6 +96,101 @@ test("POST /auth/signup normalizes email and stores salted bcrypt hashes", async
     assert.match(stored, /^\$2b\$12\$/);
     assert.equal(await compare(password, stored), true);
   }
+});
+
+test("Login issues a cookie, and /auth/me resolves only an unexpired session", async (t) => {
+  const { database, tasksUrl } = await startTestServer(t);
+  const signupUrl = new URL("/auth/signup", tasksUrl).href;
+  const loginUrl = new URL("/auth/login", tasksUrl).href;
+  const meUrl = new URL("/auth/me", tasksUrl);
+  const credentials = { email: "first@example.com", password: "test-only-password" };
+  const signup = await sendTask(signupUrl, "POST", credentials);
+  assert.equal(signup.status, 201);
+  const user = await signup.json();
+
+  const beforeLogin = await fetch(meUrl);
+  assert.equal(beforeLogin.status, 401);
+  await beforeLogin.body?.cancel();
+
+  const login = await sendTask(loginUrl, "POST", { ...credentials, email: " FIRST@example.com " });
+  assert.equal(login.status, 200);
+  assert.deepEqual(await login.json(), user);
+  const setCookie = login.headers.get("set-cookie");
+  assert.ok(setCookie);
+  assert.match(setCookie, /^tracker_session=[A-Za-z0-9_-]{43};/);
+  for (const flag of ["Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=86400"]) {
+    assert.ok(setCookie.split("; ").includes(flag));
+  }
+  assert.ok(!setCookie.split("; ").includes("Secure"));
+  const cookie = setCookie.split(";", 1)[0];
+  const id = cookie.slice("tracker_session=".length);
+  const stored = database.prepare("SELECT token_hash, user_id, expires_at FROM sessions").get();
+  assert.ok(stored);
+  assert.equal(stored.token_hash, createHash("sha256").update(id).digest("hex"));
+  assert.equal(stored.user_id, user.id);
+  assert.ok(typeof stored.expires_at === "number" && stored.expires_at > Date.now());
+
+  const headers = { Cookie: cookie };
+  const sessionUser = await fetch(meUrl, { headers });
+  assert.equal(sessionUser.status, 200);
+  assert.equal(sessionUser.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await sessionUser.json(), user);
+
+  database.exec("UPDATE sessions SET expires_at = 0");
+  const expired = await fetch(meUrl, { headers });
+  assert.equal(expired.status, 401);
+  await expired.body?.cancel();
+});
+
+test("Login failures match, a fresh login rotates the session, and logout revokes it", async (t) => {
+  const { database, tasksUrl } = await startTestServer(t, undefined, openTaskDatabase(":memory:"), true);
+  const signupUrl = new URL("/auth/signup", tasksUrl).href;
+  const loginUrl = new URL("/auth/login", tasksUrl).href;
+  const meUrl = new URL("/auth/me", tasksUrl);
+  const logoutUrl = new URL("/auth/logout", tasksUrl);
+  const credentials = { email: "first@example.com", password: "test-only-password" };
+  const signup = await sendTask(signupUrl, "POST", credentials);
+  assert.equal(signup.status, 201);
+  const user = await signup.json();
+
+  for (const input of [
+    { ...credentials, password: "wrong-password" },
+    { ...credentials, email: "unknown@example.com" },
+  ]) {
+    const failure = await sendTask(loginUrl, "POST", input);
+    assert.equal(failure.status, 401);
+    assert.equal(failure.headers.get("set-cookie"), null);
+    assert.deepEqual(await failure.json(), { error: "Invalid email or password." });
+  }
+
+  const login = await sendTask(loginUrl, "POST", credentials);
+  assert.equal(login.status, 200);
+  assert.deepEqual(await login.json(), user);
+  const setCookie = login.headers.get("set-cookie");
+  assert.ok(setCookie);
+  assert.ok(setCookie.split("; ").includes("Secure"));
+  const firstCookie = setCookie.split(";", 1)[0];
+
+  const secondLogin = await sendTask(loginUrl, "POST", credentials, firstCookie);
+  assert.equal(secondLogin.status, 200);
+  await secondLogin.json();
+  const secondCookie = secondLogin.headers.get("set-cookie")?.split(";", 1)[0];
+  assert.ok(secondCookie && secondCookie !== firstCookie);
+  const oldSession = await fetch(meUrl, { headers: { Cookie: firstCookie } });
+  assert.equal(oldSession.status, 401);
+  await oldSession.body?.cancel();
+
+  const headers = { Cookie: secondCookie };
+  const logout = await fetch(logoutUrl, { method: "POST", headers });
+  assert.equal(logout.status, 204);
+  const cleared = logout.headers.get("set-cookie");
+  assert.match(cleared ?? "", /^tracker_session=;/);
+  assert.ok(cleared?.split("; ").includes("Max-Age=0"));
+  assert.ok(cleared?.split("; ").includes("Secure"));
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sessions").get()?.count, 0);
+  const revoked = await fetch(meUrl, { headers });
+  assert.equal(revoked.status, 401);
+  await revoked.body?.cancel();
 });
 
 test("GET / and its assets serve the task tracker on the API origin", async (t) => {
