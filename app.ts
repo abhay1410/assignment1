@@ -3,11 +3,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { DatabaseSync } from "node:sqlite";
 import { runTaskTransaction } from "./database.ts";
 import {
-  cleanParsedTask,
-  maxParsedTasks,
+  createSmartAddDraftStore,
+  omitRepeatedDescription,
   parsedTaskBatchSchema,
   parsedTaskSchema,
-  smartAddBatchSchema,
   smartAddInput,
   type TaskParser,
 } from "./smart-add.ts";
@@ -44,8 +43,8 @@ function sendMethodNotAllowed(response: ServerResponse, allow: string) {
   sendJson(response, 405, { error: "Method not allowed" });
 }
 
-function formatTask({ source, ...task }: Record<string, unknown>) {
-  return source === "smart_add" ? { ...task, source } : task;
+function formatTask({ ai_generated, ...task }: Record<string, unknown>) {
+  return ai_generated === 1 ? { ...task, source: "smart_add" } : task;
 }
 
 function sendTask(response: ServerResponse, task: Record<string, unknown> | undefined) {
@@ -127,7 +126,13 @@ function readTaskReplacement(body: Record<string, unknown>, response: ServerResp
   };
 }
 
-async function sendParsedTask(request: IncomingMessage, response: ServerResponse, multiple: boolean, parseTask?: TaskParser) {
+async function sendParsedTask(
+  request: IncomingMessage,
+  response: ServerResponse,
+  multiple: boolean,
+  drafts: ReturnType<typeof createSmartAddDraftStore>,
+  parseTask?: TaskParser,
+) {
   const body = await readJsonObject(request, response);
   if (!body) {
     return;
@@ -171,34 +176,38 @@ async function sendParsedTask(request: IncomingMessage, response: ServerResponse
     return;
   }
   const cleaned = "tasks" in task.data
-    ? { tasks: task.data.tasks.map(cleanParsedTask) }
-    : cleanParsedTask(task.data);
+    ? { tasks: task.data.tasks.map(omitRepeatedDescription) }
+    : omitRepeatedDescription(task.data);
+  const token = drafts.add("tasks" in cleaned ? cleaned.tasks : [cleaned]);
+  response.setHeader("Cache-Control", "no-store");
+  response.setHeader("Smart-Add-Token", token);
   sendJson(response, 200, cleaned);
 }
 
 export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser) {
+  const drafts = createSmartAddDraftStore();
   const listTasks = database.prepare(`
-    SELECT id, title, description, status, created_at, source
+    SELECT id, title, description, status, created_at, ai_generated
     FROM tasks
     WHERE ($status IS NULL OR status = $status)
     ORDER BY id
     LIMIT $limit OFFSET $offset
   `);
   const findTask = database.prepare(`
-    SELECT id, title, description, status, created_at, source
+    SELECT id, title, description, status, created_at, ai_generated
     FROM tasks
     WHERE id = ?
   `);
   const insertTask = database.prepare(`
-    INSERT INTO tasks (title, description, status, source)
+    INSERT INTO tasks (title, description, status, ai_generated)
     VALUES (?, ?, ?, ?)
-    RETURNING id, title, description, status, created_at, source
+    RETURNING id, title, description, status, created_at, ai_generated
   `);
   const updateTask = database.prepare(`
     UPDATE tasks
     SET title = ?, description = ?, status = ?
     WHERE id = ?
-    RETURNING id, title, description, status, created_at, source
+    RETURNING id, title, description, status, created_at, ai_generated
   `);
   const patchTask = database.prepare(`
     UPDATE tasks
@@ -206,12 +215,12 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser)
         description = CASE WHEN $setDescription THEN $description ELSE description END,
         status = COALESCE($status, status)
     WHERE id = $id
-    RETURNING id, title, description, status, created_at, source
+    RETURNING id, title, description, status, created_at, ai_generated
   `);
   const deleteTask = database.prepare("DELETE FROM tasks WHERE id = ?");
 
-  function createTask(title: string, description: string | null, status: string, source: "manual" | "smart_add") {
-    const task = insertTask.get(title, description, status, source);
+  function createTask(title: string, description: string | null, status: string, aiGenerated = false) {
+    const task = insertTask.get(title, description, status, Number(aiGenerated));
     if (!task) {
       throw new Error("SQLite did not return the created task.");
     }
@@ -260,22 +269,32 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser)
         if (!body) {
           return;
         }
-        const source = body.source === undefined ? "manual" : body.source;
-        if (source !== "manual" && source !== "smart_add") {
-          sendJson(response, 422, { error: "Source must be manual or smart_add." });
+        if (Object.hasOwn(body, "source")) {
+          sendJson(response, 422, { error: "Task source is assigned by the server." });
           return;
         }
 
-        if (source === "smart_add" && Object.hasOwn(body, "tasks")) {
-          const batch = smartAddBatchSchema.safeParse(body);
-          if (!batch.success) {
-            sendJson(response, 422, { error: `Provide 1 to ${maxParsedTasks} valid Smart Add tasks.` });
+        if (Object.hasOwn(body, "smartAddToken")) {
+          const { smartAddToken } = body;
+          if (typeof smartAddToken !== "string" || Object.keys(body).length !== 1) {
+            sendJson(response, 422, { error: "Send only the Smart Add token to save a suggestion." });
+            return;
+          }
+          const suggestions = drafts.get(smartAddToken);
+          if (!suggestions) {
+            sendJson(response, 409, { error: "Smart Add suggestion is unavailable. Request a new suggestion." });
             return;
           }
           const tasks = runTaskTransaction(database, () =>
-            batch.data.tasks.map((task) => createTask(task.title, task.description, "todo", source)),
+            suggestions.map((task) => createTask(task.title, task.description, "todo", true)),
           );
-          sendJson(response, 201, { tasks });
+          drafts.remove(smartAddToken);
+          if (tasks.length === 1) {
+            response.setHeader("Location", `/tasks/${tasks[0].id}`);
+            sendJson(response, 201, tasks[0]);
+          } else {
+            sendJson(response, 201, { tasks });
+          }
           return;
         }
 
@@ -284,7 +303,7 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser)
           return;
         }
 
-        const task = createTask(input.title, input.description, input.status, source);
+        const task = createTask(input.title, input.description, input.status);
         response.setHeader("Location", `/tasks/${task.id}`);
         sendJson(response, 201, task);
         return;
@@ -304,7 +323,7 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser)
           sendJson(response, 422, { error: "multiple must be true or false." });
           return;
         }
-        await sendParsedTask(request, response, multiple === "true", parseTask);
+        await sendParsedTask(request, response, multiple === "true", drafts, parseTask);
         return;
       }
 

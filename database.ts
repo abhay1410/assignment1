@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 
-const sourceColumn = "source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'smart_add'))";
+const aiGeneratedColumn = "ai_generated INTEGER NOT NULL DEFAULT 0 CHECK (ai_generated IN (0, 1))";
 
 export function runTaskTransaction<T>(database: DatabaseSync, work: () => T): T {
   database.exec("BEGIN IMMEDIATE");
@@ -29,13 +29,14 @@ export function openTaskDatabase(path: string | URL) {
           status TEXT NOT NULL DEFAULT 'todo'
             CHECK (status IN ('todo', 'in_progress', 'done')),
           created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-          ${sourceColumn}
+          ${aiGeneratedColumn}
         )
       `);
 
       const columns = database.prepare("PRAGMA table_info(tasks)").all();
-      if (!columns.some((column) => column.name === "source")) {
-        database.exec(`ALTER TABLE tasks ADD COLUMN ${sourceColumn}`);
+      if (!columns.some((column) => column.name === "ai_generated")) {
+        // The legacy source column recorded both Groq results and fallbacks.
+        database.exec(`ALTER TABLE tasks ADD COLUMN ${aiGeneratedColumn}`);
       }
     });
     return database;

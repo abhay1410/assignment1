@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
 export type TaskParser = (text: string, signal: AbortSignal, multiple: boolean) => Promise<unknown>;
@@ -16,42 +17,47 @@ export const parsedTaskBatchSchema = z.strictObject({
   tasks: z.array(parsedTaskSchema).min(1).max(maxParsedTasks),
 });
 
-export const smartAddBatchSchema = parsedTaskBatchSchema.extend({
-  source: z.literal("smart_add"),
-});
-
-const taskDetail = /^(\S+\s+\S.*?)\s+((?:about|from)\s+\S.*|(?:at|by|before|after)\s+(?:\d|noon\b|midnight\b).*)$/iu;
+type ParsedTask = z.infer<typeof parsedTaskSchema>;
 
 function comparableText(text: string) {
   return text.toLowerCase().replace(/\s+/gu, " ").replace(/[.!?]+$/u, "").trim();
 }
 
-function capitalizeDetail(text: string) {
-  return text[0].toUpperCase() + text.slice(1);
+export function omitRepeatedDescription({ title, description }: ParsedTask): ParsedTask {
+  return !description || comparableText(description) === comparableText(title)
+    ? { title, description: null }
+    : { title, description };
 }
 
-export function cleanParsedTask(task: z.infer<typeof parsedTaskSchema>) {
-  let { title, description } = task;
-  if (!description || comparableText(description) === comparableText(title)) {
-    description = null;
-  }
+export function createSmartAddDraftStore() {
+  const drafts = new Map<string, { tasks: ParsedTask[]; expiresAt: number }>();
+  const draftLifetimeMs = 5 * 60 * 1000;
+  const maxDrafts = 256;
 
-  const titleParts = taskDetail.exec(title);
-  if (titleParts) {
-    const [, action, detail] = titleParts;
-    const detailValue = detail.replace(/^\S+\s+/u, "");
-    if (!description || ` ${comparableText(description)} `.includes(` ${comparableText(detailValue)} `)) {
-      title = action;
-      description ??= capitalizeDetail(detail);
-    }
-  }
-
-  const descriptionParts = description && taskDetail.exec(description);
-  if (descriptionParts && comparableText(descriptionParts[1]) === comparableText(title)) {
-    description = capitalizeDetail(descriptionParts[2]);
-  }
-
-  return { title, description };
+  return {
+    add(tasks: ParsedTask[]) {
+      const now = performance.now();
+      for (const [token, draft] of drafts) {
+        if (draft.expiresAt > now && drafts.size < maxDrafts) {
+          break;
+        }
+        drafts.delete(token);
+      }
+      const token = randomUUID();
+      drafts.set(token, { tasks, expiresAt: now + draftLifetimeMs });
+      return token;
+    },
+    get(token: string) {
+      const draft = drafts.get(token);
+      if (draft && draft.expiresAt > performance.now()) {
+        return draft.tasks;
+      }
+      drafts.delete(token);
+    },
+    remove(token: string) {
+      drafts.delete(token);
+    },
+  };
 }
 
 const taskJsonSchema = {
@@ -86,13 +92,14 @@ export function createGroqTaskParser(apiKey: string | undefined): TaskParser | u
       ? `Split distinct actions into separate tasks, keeping details with the action they belong to. Return between one and ${maxParsedTasks} tasks.`
       : "Turn the user's text into one task.";
     const formatting = [
-      "Start each title with a capital letter and use a short action phrase of at most 180 characters.",
-      "If the user gives a time, location, reason, topic, or other supporting detail, include it in the description.",
-      "Keep the title focused on the action and what it applies to. Do not invent information.",
-      "Write only supporting details in the description and skip any repetition of the title.",
+      "Use a short, capitalized action title of at most 180 characters. Keep the words needed to identify the action and its object.",
+      "Move supporting information such as where to buy something, what a call is about, or when to do an action into the description.",
+      "Use null when there is no supporting information. Never repeat the title in the description or invent details.",
+      'For "buy milk from the corner shop", use title "Buy milk" and description "From the corner shop."',
+      'For "call the plumber about the kitchen sink leak", use title "Call the plumber" and description "About the kitchen sink leak."',
       'For "practice piano after lunch", use title "Practice piano" and description "After lunch."',
-      'For "email Maya about the slides", use title "Email Maya" and description "Ask about the slides."',
       'For "buy milk", use title "Buy milk" and a null description because there is no supporting detail.',
+      'For "look at the calendar", use title "Look at the calendar" and a null description. Keep phrases that are part of the action.',
     ].join(" ");
     const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",

@@ -29,7 +29,7 @@ let activeStatus = "";
 let listRequest;
 let mutating = false;
 
-async function requestTasks(path, { method = "GET", body, signal } = {}) {
+async function requestTasks(path, { method = "GET", body, signal, returnHeader } = {}) {
   const timeout = AbortSignal.timeout(10000);
   let response;
   try {
@@ -53,7 +53,7 @@ async function requestTasks(path, { method = "GET", body, signal } = {}) {
     throw new Error(result?.error ?? `The server returned HTTP ${response.status}.`);
   }
   if (result === null) throw new Error("The server sent an unreadable response.");
-  return result;
+  return returnHeader ? response.headers.get(returnHeader) : result;
 }
 
 function showMessage(element, text = "") {
@@ -178,28 +178,21 @@ smartForm.addEventListener("submit", async (event) => {
   showMessage(smartStatus, "Preparing your task…");
   setMutating(true);
   smartInput.readOnly = true;
-  let usedFallback = false;
   try {
-    const drafts = await requestTasks("/tasks/parse?multiple=true", { method: "POST", body: { text } })
-      .then(({ tasks }) => {
-        if (!Array.isArray(tasks) || tasks.length === 0) throw new Error("No parsed tasks were returned.");
-        return tasks;
-      })
-      .catch(() => {
-        usedFallback = true;
-        return [{ title: text, description: null }];
-      });
-    const single = drafts.length === 1;
-    const body = single
-      ? { ...drafts[0], source: "smart_add" }
-      : { tasks: drafts, source: "smart_add" };
+    const smartAddToken = await requestTasks("/tasks/parse?multiple=true", {
+      method: "POST",
+      body: { text },
+      returnHeader: "Smart-Add-Token",
+    }).catch(() => null);
+    const body = smartAddToken ? { smartAddToken } : { title: text, description: null };
     const saved = await requestTasks("/tasks", { method: "POST", body });
     smartForm.reset();
-    const addedMessage = single
+    const tasks = saved.tasks ?? [saved];
+    const addedMessage = tasks.length === 1
       ? "Added a task suggested by Groq."
-      : `Added ${drafts.length} tasks suggested by Groq.`;
-    showMessage(smartStatus, usedFallback ? "Saved your original sentence." : addedMessage);
-    await refreshAfterCreate(single ? saved : saved.tasks[0]);
+      : `Added ${tasks.length} tasks suggested by Groq.`;
+    showMessage(smartStatus, smartAddToken ? addedMessage : "Saved your original sentence.");
+    await refreshAfterCreate(tasks[0]);
   } catch (error) {
     showMessage(smartStatus);
     showMessage(smartError, `Could not add task. ${error.message}`);

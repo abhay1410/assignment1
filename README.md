@@ -27,9 +27,9 @@ GROQ_API_KEY=your_key_here
 
 The server reads the key from `process.env.GROQ_API_KEY`. Git ignores `.env`. Restart the server after adding or changing the key.
 
-Enter a sentence such as **Buy milk from the market and call the plumber about the kitchen sink leak** in **Smart Add**, then click **Add with AI**. The tracker sends the sentence to Groq's GPT-OSS 20B model and asks for up to five tasks in a fixed JSON format. Zod checks each title and description, and the tracker removes repeated wording before saving. Tasks added this way have an **AI** badge, so you can spot them after a refresh.
+Enter a sentence such as **Buy milk from the market and call the plumber about the kitchen sink leak** in **Smart Add**, then click **Add with AI**. The tracker asks Groq's GPT-OSS 20B model for up to five tasks in a fixed JSON format. The prompt explains how to divide the sentence into titles and descriptions. Zod checks each suggestion, and the server drops any description that just repeats its title. Tasks saved from a validated Groq suggestion get an **AI** badge.
 
-If the key is missing, the model fails to respond, or the reply is invalid, Smart Add saves your original sentence as one task. The server allows up to five seconds for the Groq call. The manual form also works without a key.
+If the key is missing, the model fails to respond, or the reply is invalid, Smart Add saves your original sentence as a regular task without an AI badge. Older Smart Add tasks also display without a badge because the previous format grouped Groq suggestions and fallbacks together. The server allows up to five seconds for the Groq call.
 
 To inspect a suggestion in PowerShell before saving it, run:
 
@@ -55,7 +55,7 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 
 Creating or replacing a single task requires a non-empty `title`. An omitted `description` becomes `null`, and an omitted `status` becomes `todo`. Status must be `todo`, `in_progress`, or `done`. SQLite assigns `id` and `created_at` when it creates the task.
 
-Parsing prepares task fields for a separate save request. The browser saves single suggestions through `POST /tasks` with `source: "smart_add"`. To save several suggestions together, it sends `{source: "smart_add", tasks: [...]}` to the same endpoint and receives `201` with the saved tasks. The database saves the whole group together.
+After a successful parse, the server keeps the validated suggestions for up to five minutes and returns a one-use code in the `Smart-Add-Token` header. Send `{"smartAddToken":"..."}` to `POST /tasks` to save the exact suggestions the server kept. The server assigns `source: "smart_add"` in the saved task response. A single task returns `201` with its address in `Location`. Several tasks are saved together and return `201` with `{tasks: [...]}`.
 
 `PATCH` accepts any combination of `title`, `description`, and `status`, with at least one field required. Omitted fields keep their current values. Send `{"description":null}` to clear a description. Both update methods keep the task's ID and creation time.
 
