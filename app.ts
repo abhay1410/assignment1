@@ -20,6 +20,9 @@ const invalidLogin = { error: "Invalid email or password." };
 const loginRequired = { error: "Sign in to continue." };
 const frontendFiles = new Map([
   ["/", { file: "index.html", contentType: "text/html; charset=utf-8" }],
+  ["/login", { file: "login.html", contentType: "text/html; charset=utf-8" }],
+  ["/signup", { file: "signup.html", contentType: "text/html; charset=utf-8" }],
+  ["/auth.js", { file: "auth.js", contentType: "text/javascript; charset=utf-8" }],
   ["/styles.css", { file: "styles.css", contentType: "text/css; charset=utf-8" }],
   ["/tracker.js", { file: "tracker.js", contentType: "text/javascript; charset=utf-8" }],
 ]);
@@ -307,6 +310,17 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
         if (request.method !== "GET" && request.method !== "HEAD") {
           sendMethodNotAllowed(response, "GET, HEAD");
           return;
+        }
+
+        if (path === "/" || path === "/login" || path === "/signup") {
+          response.setHeader("Cache-Control", "no-store");
+          const signedIn = Boolean(sessions.currentUser(request));
+          if (path === "/" ? !signedIn : signedIn) {
+            response.statusCode = 303;
+            response.setHeader("Location", signedIn ? "/" : "/login");
+            response.end();
+            return;
+          }
         }
 
         const content = await readFile(new URL(`./public/${frontend.file}`, import.meta.url));

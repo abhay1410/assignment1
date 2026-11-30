@@ -65,6 +65,43 @@ h1 {
 
 .page-header p { color: var(--muted); margin-top: .375rem; }
 
+.account-area { min-width: 0; max-width: 22rem; margin-inline-start: auto; }
+
+.account-summary {
+  display: flex;
+  align-items: center;
+  gap: .875rem;
+  padding: .625rem .75rem .625rem 1rem;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: .875rem;
+}
+
+.account-identity { min-width: 0; overflow-wrap: anywhere; }
+.account-label { display: block; color: var(--muted); font-size: .75rem; }
+.account-summary #account-email { margin: 0; color: inherit; font-size: .875rem; font-weight: 650; }
+.account-summary button { flex: 0 0 auto; }
+
+.auth-page {
+  display: grid;
+  min-height: 100svh;
+  place-items: center;
+  padding: 2rem 1rem;
+  background: radial-gradient(ellipse at 50% 20%, #eeebff, #f7f7fb 70%);
+}
+
+.auth-shell { width: min(100%, 28rem); }
+.auth-brand { display: flex; align-items: center; gap: .75rem; margin-bottom: 1.125rem; font-weight: 700; }
+.auth-brand .app-icon { width: 2.5rem; height: 2.5rem; border-radius: .75rem; }
+.auth-brand .app-icon::before { width: .6rem; height: 1rem; }
+.auth-panel { padding: clamp(1.25rem, 6vw, 2rem); }
+.auth-panel h1 { font-size: clamp(1.9rem, 7vw, 2.5rem); }
+#auth-form { display: grid; gap: 1rem; margin-top: 1.5rem; }
+.auth-switch, .field-hint { color: var(--muted); font-size: .875rem; }
+.auth-switch { margin-top: 1.25rem; }
+.auth-switch a { color: var(--primary); font-weight: 650; text-underline-offset: .18em; }
+.auth-notice { margin-top: 1rem; padding: .625rem .75rem; color: #245f49; background: #edf8f1; border-radius: .625rem; }
+
 .workspace {
   display: flex;
   align-items: flex-start;
@@ -241,8 +278,10 @@ textarea { resize: vertical; }
 
 @media (max-width: 35rem) {
   .page { width: calc(100% - 2rem); }
-  .page-header { gap: .75rem; }
+  .page-header { gap: .75rem; flex-wrap: wrap; }
   .app-icon { width: 2.875rem; height: 2.875rem; }
+  .account-area { flex-basis: 100%; max-width: none; margin-inline-start: 0; }
+  .account-summary { justify-content: space-between; }
   .compose, .tasks-header, .task-results { padding-inline: 1rem; }
   .task-card { align-items: flex-start; flex-direction: column; }
 }

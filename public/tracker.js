@@ -24,12 +24,24 @@ const empty = document.querySelector("#empty");
 const listProblem = document.querySelector("#list-problem");
 const listError = document.querySelector("#list-error");
 const actionError = document.querySelector("#action-error");
+const accountEmail = document.querySelector("#account-email");
+const accountError = document.querySelector("#account-error");
+const signOutButton = document.querySelector("#sign-out");
 
 let activeStatus = "";
 let listRequest;
 let mutating = false;
+let redirectingToLogin = false;
 
-async function requestTasks(path, { method = "GET", body, signal, returnHeader } = {}) {
+function returnToLogin() {
+  if (redirectingToLogin) return;
+  redirectingToLogin = true;
+  list.replaceChildren();
+  accountEmail.textContent = "";
+  location.replace("/login");
+}
+
+async function requestApi(path, { method = "GET", body, signal, returnHeader } = {}) {
   const timeout = AbortSignal.timeout(10000);
   let response;
   try {
@@ -46,6 +58,10 @@ async function requestTasks(path, { method = "GET", body, signal, returnHeader }
     throw new Error(message);
   }
 
+  if (response.status === 401) {
+    returnToLogin();
+    throw new Error("Sign in to continue.");
+  }
   if (response.status === 204) return;
 
   const result = await response.json().catch(() => null);
@@ -122,10 +138,10 @@ async function loadTasks({ clearList = false } = {}) {
 
   const query = activeStatus ? `?${new URLSearchParams({ status: activeStatus })}` : "";
   try {
-    const tasks = await requestTasks(`/tasks${query}`, { signal: controller.signal });
-    if (!controller.signal.aborted) renderTasks(tasks);
+    const tasks = await requestApi(`/tasks${query}`, { signal: controller.signal });
+    if (!controller.signal.aborted && !redirectingToLogin) renderTasks(tasks);
   } catch (error) {
-    if (!controller.signal.aborted) {
+    if (!controller.signal.aborted && !redirectingToLogin) {
       listProblem.hidden = false;
       listError.textContent = `Could not load tasks. ${error.message}`;
     }
@@ -179,13 +195,14 @@ smartForm.addEventListener("submit", async (event) => {
   setMutating(true);
   smartInput.readOnly = true;
   try {
-    const smartAddToken = await requestTasks("/tasks/parse?multiple=true", {
+    const smartAddToken = await requestApi("/tasks/parse?multiple=true", {
       method: "POST",
       body: { text },
       returnHeader: "Smart-Add-Token",
     }).catch(() => null);
+    if (redirectingToLogin) return;
     const body = smartAddToken ? { smartAddToken } : { title: text, description: null };
-    const saved = await requestTasks("/tasks", { method: "POST", body });
+    const saved = await requestApi("/tasks", { method: "POST", body });
     smartForm.reset();
     const tasks = saved.tasks ?? [saved];
     const addedMessage = tasks.length === 1
@@ -229,7 +246,7 @@ form.addEventListener("submit", async (event) => {
   titleInput.readOnly = true;
   descriptionInput.readOnly = true;
   try {
-    const task = await requestTasks("/tasks", {
+    const task = await requestApi("/tasks", {
       method: "POST",
       body: { title, description: descriptionInput.value.trim() || null },
     });
@@ -255,7 +272,7 @@ list.addEventListener("click", async (event) => {
   showMessage(actionError);
   setMutating(true);
   try {
-    await requestTasks(`/tasks/${id}`, deleting ? { method: "DELETE" } : {
+    await requestApi(`/tasks/${id}`, deleting ? { method: "DELETE" } : {
       method: "PATCH",
       body: { status: "done" },
     });
@@ -271,4 +288,26 @@ list.addEventListener("click", async (event) => {
   }
 });
 
+signOutButton.addEventListener("click", async () => {
+  signOutButton.disabled = true;
+  showMessage(accountError);
+  try {
+    await requestApi("/auth/logout", { method: "POST" });
+    returnToLogin();
+  } catch (error) {
+    if (!redirectingToLogin) {
+      showMessage(accountError, `Could not sign out. ${error.message}`);
+      signOutButton.disabled = false;
+    }
+  }
+});
+
+requestApi("/auth/me").then((account) => {
+  if (!redirectingToLogin) accountEmail.textContent = account.email;
+}).catch((error) => {
+  if (!redirectingToLogin) {
+    accountEmail.textContent = "Account unavailable";
+    showMessage(accountError, error.message);
+  }
+});
 loadTasks();

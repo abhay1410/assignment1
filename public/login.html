@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f7f7fb">
+    <title>Sign in · Task Tracker</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script type="module" src="/auth.js"></script>
+  </head>
+  <body class="auth-page">
+    <main class="auth-shell">
+      <header class="auth-brand"><span class="app-icon" aria-hidden="true"></span> Task Tracker</header>
+      <section class="panel auth-panel" aria-labelledby="auth-heading">
+        <h1 id="auth-heading">Sign in</h1>
+        <p id="auth-notice" class="auth-notice" role="status" hidden>Account created. Sign in to continue.</p>
+        <form id="auth-form" data-mode="login" method="post" action="/auth/login">
+          <div class="field">
+            <label for="email">Email</label>
+            <input id="email" name="email" type="email" autocomplete="username" maxlength="254" required>
+          </div>
+          <div class="field">
+            <label for="password">Password</label>
+            <input id="password" name="password" type="password" autocomplete="current-password" required>
+          </div>
+          <p id="auth-error" class="error" role="alert" hidden></p>
+          <button class="add-button" type="submit">Sign in</button>
+        </form>
+        <p class="auth-switch">New here? <a href="/signup">Create an account</a></p>
+      </section>
+    </main>
+  </body>
+</html>

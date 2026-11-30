@@ -220,14 +220,36 @@ test("Login failures match, a fresh login rotates the session, and logout revoke
   await revoked.body?.cancel();
 });
 
-test("GET / and its assets serve the task tracker on the API origin", async (t) => {
-  const { tasksUrl } = await startTestServer(t);
+test("Browser routes show the sign-in pages or the private tracker based on the session", async (t) => {
+  const { tasksUrl, request } = await startTaskTestServer(t);
   const pageUrl = new URL("/", tasksUrl);
-  const page = await fetch(pageUrl);
+  const signedOut = await fetch(pageUrl, { redirect: "manual" });
+  assert.equal(signedOut.status, 303);
+  assert.equal(signedOut.headers.get("location"), "/login");
+  assert.equal(signedOut.headers.get("cache-control"), "no-store");
+
+  for (const route of ["login", "signup"]) {
+    const url = new URL(`/${route}`, pageUrl);
+    const form = await fetch(url);
+    assert.equal(form.status, 200);
+    assert.equal(form.headers.get("cache-control"), "no-store");
+    const html = await form.text();
+    assert.match(html, new RegExp(`action="/auth/${route}"`));
+    assert.match(html, /type="password"/);
+    assert.match(html, /src="\/auth\.js"/);
+
+    const signedIn = await request(url, { redirect: "manual" });
+    assert.equal(signedIn.status, 303);
+    assert.equal(signedIn.headers.get("location"), "/");
+  }
+
+  const page = await request(pageUrl);
   assert.equal(page.status, 200);
   assert.match(page.headers.get("content-type") ?? "", /^text\/html\b/);
   const html = await page.text();
   assert.match(html, /<form id="task-form"/);
+  assert.match(html, /id="account-email"/);
+  assert.match(html, /id="sign-out"/);
 
   for (const [asset, type, reference] of [
     ["/styles.css", /^text\/css\b/, /href="\/styles\.css"/],
@@ -240,7 +262,12 @@ test("GET / and its assets serve the task tracker on the API origin", async (t) 
     assert.ok((await response.text()).length > 0);
   }
 
-  const head = await fetch(pageUrl, { method: "HEAD" });
+  const authScript = await fetch(new URL("/auth.js", pageUrl));
+  assert.equal(authScript.status, 200);
+  assert.match(authScript.headers.get("content-type") ?? "", /^text\/javascript\b/);
+  assert.ok((await authScript.text()).length > 0);
+
+  const head = await request(pageUrl, { method: "HEAD" });
   assert.equal(head.status, 200);
   assert.equal(await head.text(), "");
 });

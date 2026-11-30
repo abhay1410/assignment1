@@ -11,11 +11,11 @@ npm ci
 npm start
 ```
 
-Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) to see the tracker page. Use the PowerShell or curl examples below to sign in and work with your private tasks from the command line.
+Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in your browser. Choose **Create an account**, then sign in with your email and password. The tracker shows your account email in the header. Use **Sign out** to end the browser session. Use the PowerShell or curl examples below to work with the API from a terminal.
 
 The app creates `tasks.sqlite` on first start and stores your tasks there across restarts.
 
-![Task Tracker with the Smart Add box, manual form, status filters, and tasks marked with an AI badge](docs/task-tracker.png)
+![Task Tracker showing the signed-in account, task list, status filters, and task forms](docs/task-tracker.png)
 
 ## Create an account
 
@@ -80,7 +80,8 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 
 | Method | Path | Result |
 | --- | --- | --- |
-| `GET` | `/` | Open the task tracker web page. |
+| `GET` | `/` | Open the private task tracker or redirect to sign-in. |
+| `GET` | `/login`, `/signup` | Open the browser sign-in or signup form. |
 | `POST` | `/auth/signup` | Create an account. Returns `201` with public account fields. |
 | `POST` | `/auth/login` | Sign in. Returns `200` with the account and sets a session cookie. |
 | `GET`, `HEAD` | `/auth/me` | Check which account is signed in. Returns `401` without an active session. |

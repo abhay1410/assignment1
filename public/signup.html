@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f7f7fb">
+    <title>Create an account · Task Tracker</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script type="module" src="/auth.js"></script>
+  </head>
+  <body class="auth-page">
+    <main class="auth-shell">
+      <header class="auth-brand"><span class="app-icon" aria-hidden="true"></span> Task Tracker</header>
+      <section class="panel auth-panel" aria-labelledby="auth-heading">
+        <h1 id="auth-heading">Create an account</h1>
+        <form id="auth-form" data-mode="signup" method="post" action="/auth/signup">
+          <div class="field">
+            <label for="email">Email</label>
+            <input id="email" name="email" type="email" autocomplete="username" maxlength="254" required>
+          </div>
+          <div class="field">
+            <label for="password">Password</label>
+            <input id="password" name="password" type="password" autocomplete="new-password" aria-describedby="password-hint" minlength="8" required>
+            <p id="password-hint" class="field-hint">Use at least 8 characters and no more than 72 UTF-8 bytes.</p>
+          </div>
+          <p id="auth-error" class="error" role="alert" hidden></p>
+          <button class="add-button" type="submit">Create account</button>
+        </form>
+        <p class="auth-switch">Already have an account? <a href="/login">Sign in</a></p>
+      </section>
+    </main>
+  </body>
+</html>
