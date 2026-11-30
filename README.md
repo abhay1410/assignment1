@@ -17,6 +17,16 @@ The app creates `tasks.sqlite` on first start and stores your tasks there across
 
 ![Task Tracker with the Smart Add box, manual form, status filters, and tasks marked with an AI badge](docs/task-tracker.png)
 
+## Create an account
+
+`POST /auth/signup` accepts an email and password and returns `201` with the new account's ID, email, and creation time. The server trims and lowercases email addresses. Passwords must have at least eight characters and fit within bcrypt's 72-byte UTF-8 limit. SQLite stores a salted bcrypt hash with cost 12.
+
+```powershell
+'{"email":"learner@example.com","password":"learning-only-passphrase"}' | curl.exe -i --json '@-' http://127.0.0.1:8000/auth/signup
+```
+
+An email already in use returns `409`. Invalid signup fields return `422`.
+
 ## Smart Add
 
 Create a Groq API key in the [Groq console](https://console.groq.com/). In the project folder, create a file named `.env` next to `package.json` and add this line with your own key:
@@ -44,6 +54,7 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | Method | Path | Result |
 | --- | --- | --- |
 | `GET` | `/` | Open the task tracker web page. |
+| `POST` | `/auth/signup` | Create an account. Returns `201` with public account fields. |
 | `POST` | `/tasks` | Create a task. Returns `201` with the new task and its address in `Location`. |
 | `POST` | `/tasks/parse` | Send `{text}` and get a suggested `{title, description}`. Add `?multiple=true` to get `{tasks: [...]}`. |
 | `GET` | `/tasks` | List tasks in ID order. Returns `200` with an array. |

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { compare } from "bcryptjs";
 import { createTaskServer } from "../app.ts";
 import { openTaskDatabase } from "../database.ts";
 import type { TaskParser } from "../smart-add.ts";
@@ -51,6 +52,46 @@ function sendTask(url: string, method: "POST" | "PUT" | "PATCH", body: object) {
     body: JSON.stringify(body),
   });
 }
+
+test("POST /auth/signup normalizes email and stores salted bcrypt hashes", async (t) => {
+  const { database, tasksUrl } = await startTestServer(t);
+  const url = new URL("/auth/signup", tasksUrl).href;
+  const password = "test-only-password";
+  const response = await sendTask(url, "POST", { email: "  FIRST@example.com ", password });
+  assert.equal(response.status, 201);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const user = await response.json();
+  assert.deepEqual(Object.keys(user).sort(), ["created_at", "email", "id"]);
+  assert.equal(user.email, "first@example.com");
+  assert.ok(user.created_at);
+
+  const second = await sendTask(url, "POST", { email: "second@example.com", password });
+  assert.equal(second.status, 201);
+  await second.json();
+
+  const duplicate = await sendTask(url, "POST", { email: "FIRST@example.com", password: "different-password" });
+  assert.equal(duplicate.status, 409);
+  await duplicate.json();
+
+  for (const input of [
+    { email: "invalid", password },
+    { email: "third@example.com", password: "short" },
+    { email: "third@example.com", password: "é".repeat(37) },
+  ]) {
+    const invalid = await sendTask(url, "POST", input);
+    assert.equal(invalid.status, 422);
+    await invalid.json();
+  }
+
+  const hashes = database.prepare("SELECT password_hash FROM users ORDER BY id").all().map((row) => row.password_hash);
+  assert.equal(hashes.length, 2);
+  assert.notEqual(hashes[0], hashes[1]);
+  for (const stored of hashes) {
+    assert.equal(typeof stored, "string");
+    assert.match(stored, /^\$2b\$12\$/);
+    assert.equal(await compare(password, stored), true);
+  }
+});
 
 test("GET / and its assets serve the task tracker on the API origin", async (t) => {
   const { tasksUrl } = await startTestServer(t);

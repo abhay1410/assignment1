@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
+import { createAccountStore, signupInput } from "./accounts.ts";
 import { runTaskTransaction } from "./database.ts";
 import {
   createSmartAddDraftStore,
@@ -58,7 +59,7 @@ function sendTask(response: ServerResponse, task: Record<string, unknown> | unde
 async function readJsonObject(request: IncomingMessage, response: ServerResponse) {
   const contentType = request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
   if (contentType !== "application/json") {
-    sendJson(response, 415, { error: "Send the task as application/json" });
+    sendJson(response, 415, { error: "Send the request body as application/json" });
     return;
   }
 
@@ -71,7 +72,7 @@ async function readJsonObject(request: IncomingMessage, response: ServerResponse
     }
   }
   if (bodyBytes > maxBodyBytes) {
-    sendJson(response, 413, { error: "Task data exceeds 64 KiB" });
+    sendJson(response, 413, { error: "Request body exceeds 64 KiB" });
     return;
   }
 
@@ -84,7 +85,7 @@ async function readJsonObject(request: IncomingMessage, response: ServerResponse
   }
 
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
-    sendJson(response, 422, { error: "Task must be a JSON object" });
+    sendJson(response, 422, { error: "Request body must be a JSON object" });
     return;
   }
 
@@ -185,6 +186,7 @@ async function sendParsedTask(
 }
 
 export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser) {
+  const accounts = createAccountStore(database);
   const drafts = createSmartAddDraftStore();
   const listTasks = database.prepare(`
     SELECT id, title, description, status, created_at, ai_generated
@@ -231,6 +233,30 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser)
     try {
       const target = request.url ?? "";
       const path = target.split("?", 1)[0];
+      if (path === "/auth/signup") {
+        if (request.method !== "POST") {
+          sendMethodNotAllowed(response, "POST");
+          return;
+        }
+        response.setHeader("Cache-Control", "no-store");
+        const body = await readJsonObject(request, response);
+        if (!body) {
+          return;
+        }
+        const input = signupInput.safeParse(body);
+        if (!input.success) {
+          sendJson(response, 422, { error: "Use a valid email and a password of at least 8 characters and no more than 72 UTF-8 bytes." });
+          return;
+        }
+
+        const user = await accounts.signup(input.data.email, input.data.password);
+        if (!user) {
+          sendJson(response, 409, { error: "Email is already registered." });
+          return;
+        }
+        sendJson(response, 201, user);
+        return;
+      }
       const frontend = frontendFiles.get(path);
       if (frontend) {
         if (request.method !== "GET" && request.method !== "HEAD") {
