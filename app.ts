@@ -1,6 +1,16 @@
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
+import { runTaskTransaction } from "./database.ts";
+import {
+  cleanParsedTask,
+  maxParsedTasks,
+  parsedTaskBatchSchema,
+  parsedTaskSchema,
+  smartAddBatchSchema,
+  smartAddInput,
+  type TaskParser,
+} from "./smart-add.ts";
 
 const maxBodyBytes = 64 * 1024;
 const taskNotFound = { error: "Task not found" };
@@ -34,15 +44,19 @@ function sendMethodNotAllowed(response: ServerResponse, allow: string) {
   sendJson(response, 405, { error: "Method not allowed" });
 }
 
+function formatTask({ source, ...task }: Record<string, unknown>) {
+  return source === "smart_add" ? { ...task, source } : task;
+}
+
 function sendTask(response: ServerResponse, task: Record<string, unknown> | undefined) {
   if (task) {
-    sendJson(response, 200, task);
+    sendJson(response, 200, formatTask(task));
   } else {
     sendJson(response, 404, taskNotFound);
   }
 }
 
-async function readTaskChanges(request: IncomingMessage, response: ServerResponse) {
+async function readJsonObject(request: IncomingMessage, response: ServerResponse) {
   const contentType = request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
   if (contentType !== "application/json") {
     sendJson(response, 415, { error: "Send the task as application/json" });
@@ -75,7 +89,11 @@ async function readTaskChanges(request: IncomingMessage, response: ServerRespons
     return;
   }
 
-  const { title, description, status } = body as Record<string, unknown>;
+  return body as Record<string, unknown>;
+}
+
+function readTaskChanges(body: Record<string, unknown>, response: ServerResponse) {
+  const { title, description, status } = body;
   if (title !== undefined && (typeof title !== "string" || title.trim() === "")) {
     sendJson(response, 422, { error: "Title must be non-empty text" });
     return;
@@ -92,8 +110,8 @@ async function readTaskChanges(request: IncomingMessage, response: ServerRespons
   return { title: title?.trim(), description, status };
 }
 
-async function readTaskReplacement(request: IncomingMessage, response: ServerResponse) {
-  const changes = await readTaskChanges(request, response);
+function readTaskReplacement(body: Record<string, unknown>, response: ServerResponse) {
+  const changes = readTaskChanges(body, response);
   if (!changes) {
     return;
   }
@@ -109,29 +127,78 @@ async function readTaskReplacement(request: IncomingMessage, response: ServerRes
   };
 }
 
-export function createTaskServer(database: DatabaseSync) {
+async function sendParsedTask(request: IncomingMessage, response: ServerResponse, multiple: boolean, parseTask?: TaskParser) {
+  const body = await readJsonObject(request, response);
+  if (!body) {
+    return;
+  }
+  const input = smartAddInput.safeParse(body);
+  if (!input.success) {
+    sendJson(response, 422, { error: "Provide text between 1 and 2,000 characters." });
+    return;
+  }
+  if (!parseTask) {
+    sendJson(response, 503, { error: "Smart Add is missing a Groq API key." });
+    return;
+  }
+
+  const started = performance.now();
+  const signal = AbortSignal.timeout(5000);
+  let output: unknown;
+  let failed = false;
+  try {
+    output = await parseTask(input.data.text, signal, multiple);
+    signal.throwIfAborted();
+  } catch {
+    failed = true;
+  }
+  const duration = Math.round(performance.now() - started);
+  response.setHeader("Server-Timing", `groq;dur=${duration}`);
+  console.info(`Smart Add: Groq call took ${duration} ms.`);
+
+  if (failed) {
+    if (signal.aborted) {
+      sendJson(response, 504, { error: "The AI took too long to respond." });
+    } else {
+      sendJson(response, 502, { error: "Could not get a response from the AI." });
+    }
+    return;
+  }
+
+  const task = (multiple ? parsedTaskBatchSchema : parsedTaskSchema).safeParse(output);
+  if (!task.success) {
+    sendJson(response, 502, { error: "The AI returned an invalid task." });
+    return;
+  }
+  const cleaned = "tasks" in task.data
+    ? { tasks: task.data.tasks.map(cleanParsedTask) }
+    : cleanParsedTask(task.data);
+  sendJson(response, 200, cleaned);
+}
+
+export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser) {
   const listTasks = database.prepare(`
-    SELECT id, title, description, status, created_at
+    SELECT id, title, description, status, created_at, source
     FROM tasks
     WHERE ($status IS NULL OR status = $status)
     ORDER BY id
     LIMIT $limit OFFSET $offset
   `);
   const findTask = database.prepare(`
-    SELECT id, title, description, status, created_at
+    SELECT id, title, description, status, created_at, source
     FROM tasks
     WHERE id = ?
   `);
   const insertTask = database.prepare(`
-    INSERT INTO tasks (title, description, status)
-    VALUES (?, ?, ?)
-    RETURNING id, title, description, status, created_at
+    INSERT INTO tasks (title, description, status, source)
+    VALUES (?, ?, ?, ?)
+    RETURNING id, title, description, status, created_at, source
   `);
   const updateTask = database.prepare(`
     UPDATE tasks
     SET title = ?, description = ?, status = ?
     WHERE id = ?
-    RETURNING id, title, description, status, created_at
+    RETURNING id, title, description, status, created_at, source
   `);
   const patchTask = database.prepare(`
     UPDATE tasks
@@ -139,9 +206,17 @@ export function createTaskServer(database: DatabaseSync) {
         description = CASE WHEN $setDescription THEN $description ELSE description END,
         status = COALESCE($status, status)
     WHERE id = $id
-    RETURNING id, title, description, status, created_at
+    RETURNING id, title, description, status, created_at, source
   `);
   const deleteTask = database.prepare("DELETE FROM tasks WHERE id = ?");
+
+  function createTask(title: string, description: string | null, status: string, source: "manual" | "smart_add") {
+    const task = insertTask.get(title, description, status, source);
+    if (!task) {
+      throw new Error("SQLite did not return the created task.");
+    }
+    return formatTask(task);
+  }
 
   return createServer(async (request, response) => {
     try {
@@ -177,25 +252,59 @@ export function createTaskServer(database: DatabaseSync) {
         }
 
         const tasks = listTasks.all({ $status: status, $limit: limit, $offset: offset });
-        sendJson(response, 200, tasks);
+        sendJson(response, 200, tasks.map(formatTask));
         return;
       }
       if (request.method === "POST" && path === "/tasks") {
-        const input = await readTaskReplacement(request, response);
+        const body = await readJsonObject(request, response);
+        if (!body) {
+          return;
+        }
+        const source = body.source === undefined ? "manual" : body.source;
+        if (source !== "manual" && source !== "smart_add") {
+          sendJson(response, 422, { error: "Source must be manual or smart_add." });
+          return;
+        }
+
+        if (source === "smart_add" && Object.hasOwn(body, "tasks")) {
+          const batch = smartAddBatchSchema.safeParse(body);
+          if (!batch.success) {
+            sendJson(response, 422, { error: `Provide 1 to ${maxParsedTasks} valid Smart Add tasks.` });
+            return;
+          }
+          const tasks = runTaskTransaction(database, () =>
+            batch.data.tasks.map((task) => createTask(task.title, task.description, "todo", source)),
+          );
+          sendJson(response, 201, { tasks });
+          return;
+        }
+
+        const input = readTaskReplacement(body, response);
         if (!input) {
           return;
         }
 
-        const task = insertTask.get(input.title, input.description, input.status);
-        if (!task) {
-          throw new Error("SQLite did not return the created task.");
-        }
+        const task = createTask(input.title, input.description, input.status, source);
         response.setHeader("Location", `/tasks/${task.id}`);
         sendJson(response, 201, task);
         return;
       }
       if (path === "/tasks") {
         sendMethodNotAllowed(response, "GET, HEAD, POST");
+        return;
+      }
+      if (path === "/tasks/parse") {
+        if (request.method !== "POST") {
+          sendMethodNotAllowed(response, "POST");
+          return;
+        }
+        const query = new URLSearchParams(target.slice(path.length + 1));
+        const multiple = query.get("multiple");
+        if (multiple !== null && multiple !== "true" && multiple !== "false") {
+          sendJson(response, 422, { error: "multiple must be true or false." });
+          return;
+        }
+        await sendParsedTask(request, response, multiple === "true", parseTask);
         return;
       }
 
@@ -217,7 +326,11 @@ export function createTaskServer(database: DatabaseSync) {
           sendTask(response, findTask.get(id));
           return;
         case "PUT": {
-          const input = await readTaskReplacement(request, response);
+          const body = await readJsonObject(request, response);
+          if (!body) {
+            return;
+          }
+          const input = readTaskReplacement(body, response);
           if (input) {
             const task = updateTask.get(input.title, input.description, input.status, id);
             sendTask(response, task);
@@ -225,7 +338,11 @@ export function createTaskServer(database: DatabaseSync) {
           return;
         }
         case "PATCH": {
-          const changes = await readTaskChanges(request, response);
+          const body = await readJsonObject(request, response);
+          if (!body) {
+            return;
+          }
+          const changes = readTaskChanges(body, response);
           if (!changes) {
             return;
           }

@@ -8,5 +8,8 @@
   "scripts": {
     "start": "node server.ts",
     "test": "node --test tests/tasks.test.ts"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
   }
 }

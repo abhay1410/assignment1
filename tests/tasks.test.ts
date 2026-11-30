@@ -4,10 +4,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { createTaskServer } from "../app.ts";
 import { openTaskDatabase } from "../database.ts";
+import type { TaskParser } from "../smart-add.ts";
 
-async function startTestServer(t: TestContext) {
+async function startTestServer(t: TestContext, parseTask?: TaskParser) {
   const database = openTaskDatabase(":memory:");
-  const server = createTaskServer(database);
+  const server = createTaskServer(database, parseTask);
   t.after(async () => {
     try {
       if (server.listening) {
@@ -90,6 +91,113 @@ test("POST /tasks creates a task and rejects a missing title", async (t) => {
   assert.equal(invalid.status, 422);
   assert.match((await invalid.json()).error, /Title is required/);
   assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total, 1);
+});
+
+test("POST /tasks/parse rejects invalid AI output before a task can be saved", async (t) => {
+  const validReply = { title: "Call the plumber", description: "Ask about the kitchen sink leak." };
+  const parseTask = t.mock.fn(async (text: string) => {
+    if (text === "bad reply") {
+      return { title: "Call the plumber", description: 42 };
+    }
+    return validReply;
+  });
+  const { database, tasksUrl } = await startTestServer(t, parseTask);
+  const parseUrl = `${tasksUrl}/parse`;
+  const count = () => database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total;
+
+  const empty = await sendTask(parseUrl, "POST", { text: "   " });
+  assert.equal(empty.status, 422);
+  assert.equal(parseTask.mock.callCount(), 0);
+
+  const invalid = await sendTask(parseUrl, "POST", { text: "bad reply" });
+  assert.equal(invalid.status, 502);
+  assert.deepEqual(await invalid.json(), { error: "The AI returned an invalid task." });
+  assert.equal(count(), 0);
+
+  const parsed = await sendTask(parseUrl, "POST", { text: "Call the plumber about the kitchen sink leak" });
+  assert.equal(parsed.status, 200);
+  const task = await parsed.json();
+  assert.deepEqual(task, validReply);
+  assert.equal(count(), 0);
+
+  const created = await sendTask(tasksUrl, "POST", task);
+  assert.equal(created.status, 201);
+  assert.equal(count(), 1);
+  assert.equal((await created.json()).title, validReply.title);
+});
+
+test("Smart Add returns timed suggestions and saves multiple tasks together", async (t) => {
+  const drafts = [
+    { title: "Buy milk", description: null },
+    { title: "Call the plumber", description: "Ask about the kitchen sink leak." },
+  ];
+  const parseTask = t.mock.fn(async (_text: string, _signal: AbortSignal, multiple: boolean) => {
+    assert.equal(multiple, true);
+    return { tasks: drafts };
+  });
+  const { database, tasksUrl } = await startTestServer(t, parseTask);
+  const parsed = await sendTask(`${tasksUrl}/parse?multiple=true`, "POST", { text: "Buy milk and call the plumber" });
+  assert.equal(parsed.status, 200);
+  assert.match(parsed.headers.get("server-timing") ?? "", /^groq;dur=\d+$/);
+  assert.deepEqual(await parsed.json(), { tasks: drafts });
+  assert.equal(parseTask.mock.callCount(), 1);
+
+  database.exec(`
+    CREATE TEMP TRIGGER fail_second_task
+    BEFORE INSERT ON tasks WHEN NEW.title = 'Call the plumber'
+    BEGIN SELECT RAISE(ABORT, 'Simulated write failure'); END
+  `);
+  const logError = t.mock.method(console, "error", () => {});
+  const body = { tasks: drafts, source: "smart_add" };
+  const failed = await sendTask(tasksUrl, "POST", body);
+  assert.equal(failed.status, 500);
+  assert.equal(logError.mock.callCount(), 1);
+  assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total, 0);
+  database.exec("DROP TRIGGER fail_second_task");
+
+  const created = await sendTask(tasksUrl, "POST", body);
+  assert.equal(created.status, 201);
+  const { tasks } = await created.json();
+  assert.equal(tasks.length, 2);
+  assert.deepEqual(await (await fetch(tasksUrl)).json(), tasks);
+  assert.deepEqual(tasks.map(({ title, source }: { title: string; source: string }) => ({ title, source })), [
+    { title: "Buy milk", source: "smart_add" },
+    { title: "Call the plumber", source: "smart_add" },
+  ]);
+
+  const updated = await sendTask(`${tasksUrl}/${tasks[0].id}`, "PATCH", { status: "done" });
+  assert.equal(updated.status, 200);
+  assert.equal((await updated.json()).source, "smart_add");
+});
+
+test("Smart Add keeps the action in the title and removes repeated descriptions", async (t) => {
+  const drafts = [
+    { title: "Buy milk from Kwality", description: "Buy milk from kwality" },
+    { title: "Call plumber about kitchen sink leak", description: null },
+    { title: "Practice guitar", description: "Practice guitar at 7 p.m." },
+    { title: "Buy coffee", description: "buy coffee." },
+    { title: "Look at the calendar", description: null },
+  ];
+  const { tasksUrl } = await startTestServer(t, async (_text, _signal, multiple) =>
+    multiple ? { tasks: drafts } : drafts[0],
+  );
+
+  const example = { text: "A sentence for Smart Add" };
+  const single = await sendTask(`${tasksUrl}/parse`, "POST", example);
+  assert.equal(single.status, 200);
+  assert.deepEqual(await single.json(), { title: "Buy milk", description: "From Kwality" });
+
+  const batch = await sendTask(`${tasksUrl}/parse?multiple=true`, "POST", example);
+  assert.equal(batch.status, 200);
+  assert.deepEqual(await batch.json(), {
+    tasks: [
+      { title: "Buy milk", description: "From Kwality" },
+      { title: "Call plumber", description: "About kitchen sink leak" },
+      { title: "Practice guitar", description: "At 7 p.m." },
+      { title: "Buy coffee", description: null },
+      { title: "Look at the calendar", description: null },
+    ],
+  });
 });
 
 test("GET /tasks lists tasks, filters by status, and returns pages", async (t) => {
