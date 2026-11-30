@@ -30,12 +30,12 @@ export function omitRepeatedDescription({ title, description }: ParsedTask): Par
 }
 
 export function createSmartAddDraftStore() {
-  const drafts = new Map<string, { tasks: ParsedTask[]; expiresAt: number }>();
+  const drafts = new Map<string, { userId: number; tasks: ParsedTask[]; expiresAt: number }>();
   const draftLifetimeMs = 5 * 60 * 1000;
   const maxDrafts = 256;
 
   return {
-    add(tasks: ParsedTask[]) {
+    add(userId: number, tasks: ParsedTask[]) {
       const now = performance.now();
       for (const [token, draft] of drafts) {
         if (draft.expiresAt > now && drafts.size < maxDrafts) {
@@ -44,15 +44,16 @@ export function createSmartAddDraftStore() {
         drafts.delete(token);
       }
       const token = randomUUID();
-      drafts.set(token, { tasks, expiresAt: now + draftLifetimeMs });
+      drafts.set(token, { userId, tasks, expiresAt: now + draftLifetimeMs });
       return token;
     },
-    get(token: string) {
+    get(userId: number, token: string) {
       const draft = drafts.get(token);
-      if (draft && draft.expiresAt > performance.now()) {
-        return draft.tasks;
+      if (!draft || draft.expiresAt <= performance.now()) {
+        drafts.delete(token);
+        return;
       }
-      drafts.delete(token);
+      return draft.userId === userId ? draft.tasks : undefined;
     },
     remove(token: string) {
       drafts.delete(token);

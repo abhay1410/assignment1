@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -39,10 +39,37 @@ async function startTestServer(t: TestContext, parseTask?: TaskParser, database 
   return { database, tasksUrl: `http://127.0.0.1:${address.port}/tasks` };
 }
 
-function addTask(database: DatabaseSync, title: string, status = "todo", description: string | null = null) {
+function addSession(database: DatabaseSync, email: string) {
+  const user = database.prepare("INSERT INTO users (email, password_hash) VALUES (?, ?)").run(email, "unused-test-hash");
+  const userId = Number(user.lastInsertRowid);
+  const token = randomBytes(32).toString("base64url");
+  const hash = createHash("sha256").update(token).digest("hex");
+  database.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+    .run(hash, userId, Date.now() + 60000);
+  return { userId, cookie: `tracker_session=${token}` };
+}
+
+async function startTaskTestServer(t: TestContext, parseTask?: TaskParser, database = openTaskDatabase(":memory:")) {
+  const server = await startTestServer(t, parseTask, database);
+  const { userId, cookie } = addSession(database, "task-owner@example.com");
+  return {
+    ...server,
+    userId,
+    request(url: string | URL, options?: RequestInit) {
+      const headers = new Headers(options?.headers);
+      headers.set("Cookie", cookie);
+      return fetch(url, { ...options, headers });
+    },
+    send(url: string, method: "POST" | "PUT" | "PATCH", body: object) {
+      return sendTask(url, method, body, cookie);
+    },
+  };
+}
+
+function addTask(database: DatabaseSync, userId: number, title: string, status = "todo", description: string | null = null) {
   const { lastInsertRowid } = database
-    .prepare("INSERT INTO tasks (title, status, description) VALUES (?, ?, ?)")
-    .run(title, status, description);
+    .prepare("INSERT INTO tasks (user_id, title, status, description) VALUES (?, ?, ?, ?)")
+    .run(userId, title, status, description);
   return Number(lastInsertRowid);
 }
 
@@ -218,9 +245,66 @@ test("GET / and its assets serve the task tracker on the API origin", async (t) 
   assert.equal(await head.text(), "");
 });
 
+test("Every task route rejects requests without a session", async (t) => {
+  const { tasksUrl } = await startTestServer(t);
+  for (const [method, suffix] of [
+    ["GET", ""], ["HEAD", ""], ["POST", ""], ["POST", "/parse"],
+    ["GET", "/1"], ["HEAD", "/1"], ["PUT", "/1"], ["PATCH", "/1"], ["DELETE", "/1"],
+  ]) {
+    const response = await fetch(`${tasksUrl}${suffix}`, { method });
+    assert.equal(response.status, 401, `${method} /tasks${suffix}`);
+    if (method === "HEAD") {
+      assert.equal(await response.text(), "");
+    } else {
+      assert.deepEqual(await response.json(), { error: "Sign in to continue." });
+    }
+  }
+});
+
+test("An account can list its own tasks and cannot read, replace, patch, or delete another account's task", async (t) => {
+  const { database, tasksUrl, userId, request, send } = await startTaskTestServer(t);
+  const other = addSession(database, "other-task-user@example.com");
+  const privateId = addTask(database, other.userId, "Private task", "done");
+  const privateUrl = `${tasksUrl}/${privateId}`;
+
+  const created = await send(tasksUrl, "POST", { title: "My task", status: "done", user_id: other.userId });
+  assert.equal(created.status, 201);
+  const myTask = await created.json();
+  assert.equal(myTask.user_id, undefined);
+  assert.equal(database.prepare("SELECT user_id FROM tasks WHERE id = ?").get(myTask.id)?.user_id, userId);
+
+  const list = await request(`${tasksUrl}?status=done&limit=1`);
+  assert.equal(list.status, 200);
+  assert.equal(list.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await list.json(), [myTask]);
+  const nextPage = await request(`${tasksUrl}?status=done&offset=1`);
+  assert.equal(nextPage.status, 200);
+  assert.deepEqual(await nextPage.json(), []);
+
+  const absent = await request(`${tasksUrl}/${myTask.id + 1}`);
+  assert.equal(absent.status, 404);
+  const notFound = await absent.json();
+  for (const response of [
+    await request(privateUrl),
+    await send(privateUrl, "PUT", { title: "Attempted overwrite" }),
+    await send(privateUrl, "PATCH", { status: "todo" }),
+    await request(privateUrl, { method: "DELETE" }),
+  ]) {
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), notFound);
+  }
+  const otherList = await fetch(tasksUrl, { headers: { Cookie: other.cookie } });
+  assert.equal(otherList.status, 200);
+  const tasks = await otherList.json();
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].id, privateId);
+  assert.equal(tasks[0].title, "Private task");
+  assert.equal(tasks[0].status, "done");
+});
+
 test("POST /tasks creates a task and rejects a missing title", async (t) => {
-  const { database, tasksUrl } = await startTestServer(t);
-  const response = await sendTask(tasksUrl, "POST", { title: "Buy milk" });
+  const { database, tasksUrl, send } = await startTaskTestServer(t);
+  const response = await send(tasksUrl, "POST", { title: "Buy milk" });
   assert.equal(response.status, 201);
   const task = await response.json();
   assert.equal(response.headers.get("location"), `/tasks/${task.id}`);
@@ -230,7 +314,7 @@ test("POST /tasks creates a task and rejects a missing title", async (t) => {
   assert.ok(task.created_at);
   assert.equal(database.prepare("SELECT title FROM tasks WHERE id = ?").get(task.id)?.title, "Buy milk");
 
-  const invalid = await sendTask(tasksUrl, "POST", {});
+  const invalid = await send(tasksUrl, "POST", {});
   assert.equal(invalid.status, 422);
   assert.match((await invalid.json()).error, /Title is required/);
   assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total, 1);
@@ -244,21 +328,21 @@ test("POST /tasks/parse rejects invalid AI output before a task can be saved", a
     }
     return validReply;
   });
-  const { database, tasksUrl } = await startTestServer(t, parseTask);
+  const { database, tasksUrl, send } = await startTaskTestServer(t, parseTask);
   const parseUrl = `${tasksUrl}/parse`;
   const count = () => database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total;
 
-  const empty = await sendTask(parseUrl, "POST", { text: "   " });
+  const empty = await send(parseUrl, "POST", { text: "   " });
   assert.equal(empty.status, 422);
   assert.equal(parseTask.mock.callCount(), 0);
 
-  const invalid = await sendTask(parseUrl, "POST", { text: "bad reply" });
+  const invalid = await send(parseUrl, "POST", { text: "bad reply" });
   assert.equal(invalid.status, 502);
   assert.equal(invalid.headers.get("smart-add-token"), null);
   assert.deepEqual(await invalid.json(), { error: "The AI returned an invalid task." });
   assert.equal(count(), 0);
 
-  const parsed = await sendTask(parseUrl, "POST", { text: "Call the plumber about the kitchen sink leak" });
+  const parsed = await send(parseUrl, "POST", { text: "Call the plumber about the kitchen sink leak" });
   assert.equal(parsed.status, 200);
   const smartAddToken = parsed.headers.get("smart-add-token");
   assert.ok(smartAddToken);
@@ -266,7 +350,7 @@ test("POST /tasks/parse rejects invalid AI output before a task can be saved", a
   assert.deepEqual(task, validReply);
   assert.equal(count(), 0);
 
-  const created = await sendTask(tasksUrl, "POST", { smartAddToken });
+  const created = await send(tasksUrl, "POST", { smartAddToken });
   assert.equal(created.status, 201);
   assert.equal(count(), 1);
   const saved = await created.json();
@@ -274,7 +358,7 @@ test("POST /tasks/parse rejects invalid AI output before a task can be saved", a
   assert.equal(saved.source, "smart_add");
   assert.equal(created.headers.get("location"), `/tasks/${saved.id}`);
 
-  const fallback = await sendTask(tasksUrl, "POST", { title: "Save my original sentence", description: null });
+  const fallback = await send(tasksUrl, "POST", { title: "Save my original sentence", description: null });
   assert.equal(fallback.status, 201);
   assert.equal((await fallback.json()).source, undefined);
   assert.equal(count(), 2);
@@ -289,8 +373,8 @@ test("Smart Add returns timed suggestions and saves multiple tasks together", as
     assert.equal(multiple, true);
     return { tasks: drafts };
   });
-  const { database, tasksUrl } = await startTestServer(t, parseTask);
-  const parsed = await sendTask(`${tasksUrl}/parse?multiple=true`, "POST", { text: "Buy milk and call the plumber" });
+  const { database, tasksUrl, userId, request, send } = await startTaskTestServer(t, parseTask);
+  const parsed = await send(`${tasksUrl}/parse?multiple=true`, "POST", { text: "Buy milk and call the plumber" });
   assert.equal(parsed.status, 200);
   assert.match(parsed.headers.get("server-timing") ?? "", /^groq;dur=\d+$/);
   const smartAddToken = parsed.headers.get("smart-add-token");
@@ -298,13 +382,18 @@ test("Smart Add returns timed suggestions and saves multiple tasks together", as
   assert.deepEqual(await parsed.json(), { tasks: drafts });
   assert.equal(parseTask.mock.callCount(), 1);
 
-  const forgedSource = await sendTask(tasksUrl, "POST", { title: "Handwritten task", source: "smart_add" });
+  const forgedSource = await send(tasksUrl, "POST", { title: "Handwritten task", source: "smart_add" });
   assert.equal(forgedSource.status, 422);
   await forgedSource.json();
-  const forgedToken = await sendTask(tasksUrl, "POST", { smartAddToken: "not-issued" });
+  const forgedToken = await send(tasksUrl, "POST", { smartAddToken: "not-issued" });
   assert.equal(forgedToken.status, 409);
   await forgedToken.json();
-  const replacement = await sendTask(tasksUrl, "POST", { smartAddToken, title: "Handwritten task" });
+  const other = addSession(database, "other-draft-user@example.com");
+  const wrongOwner = await sendTask(tasksUrl, "POST", { smartAddToken }, other.cookie);
+  assert.equal(wrongOwner.status, 409);
+  await wrongOwner.json();
+
+  const replacement = await send(tasksUrl, "POST", { smartAddToken, title: "Handwritten task" });
   assert.equal(replacement.status, 422);
   await replacement.json();
   assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total, 0);
@@ -316,15 +405,15 @@ test("Smart Add returns timed suggestions and saves multiple tasks together", as
   `);
   const logError = t.mock.method(console, "error", () => {});
   const body = { smartAddToken };
-  const failed = await sendTask(tasksUrl, "POST", body);
+  const failed = await send(tasksUrl, "POST", body);
   assert.equal(failed.status, 500);
   assert.equal(logError.mock.callCount(), 1);
   assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total, 0);
   database.exec("DROP TRIGGER fail_second_task");
 
   const replies = await Promise.all([
-    sendTask(tasksUrl, "POST", body),
-    sendTask(tasksUrl, "POST", body),
+    send(tasksUrl, "POST", body),
+    send(tasksUrl, "POST", body),
   ]);
   const created = replies.find((reply) => reply.status === 201);
   const repeated = replies.find((reply) => reply.status === 409);
@@ -332,7 +421,7 @@ test("Smart Add returns timed suggestions and saves multiple tasks together", as
   assert.ok(repeated);
   const { tasks } = await created.json();
   assert.equal(tasks.length, 2);
-  assert.deepEqual(await (await fetch(tasksUrl)).json(), tasks);
+  assert.deepEqual(await (await request(tasksUrl)).json(), tasks);
   assert.deepEqual(tasks.map(({ title, source }: { title: string; source: string }) => ({ title, source })), [
     { title: "Buy milk", source: "smart_add" },
     { title: "Call the plumber", source: "smart_add" },
@@ -340,13 +429,14 @@ test("Smart Add returns timed suggestions and saves multiple tasks together", as
 
   await repeated.json();
   assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total, 2);
+  assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks WHERE user_id = ?").get(userId)?.total, 2);
 
-  const updated = await sendTask(`${tasksUrl}/${tasks[0].id}`, "PATCH", { status: "done" });
+  const updated = await send(`${tasksUrl}/${tasks[0].id}`, "PATCH", { status: "done" });
   assert.equal(updated.status, 200);
   assert.equal((await updated.json()).source, "smart_add");
 });
 
-test("Legacy Smart Add tasks keep their data without an unverified badge", async (t) => {
+test("The database migration archives original tasks and gives accounts an empty list", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "task-tracker-"));
   const path = join(directory, "tasks.sqlite");
   const legacy = new DatabaseSync(path);
@@ -362,16 +452,23 @@ test("Legacy Smart Add tasks keep their data without an unverified badge", async
     legacy.close();
   }
 
-  const { tasksUrl } = await startTestServer(t, undefined, openTaskDatabase(path));
+  // Open the database twice to check that the migration can be rerun safely.
+  openTaskDatabase(path).close();
+  const { database, tasksUrl, request } = await startTaskTestServer(t, undefined, openTaskDatabase(path));
   t.after(async () => {
     await rm(path);
     await rmdir(directory);
   });
-  const result = await fetch(`${tasksUrl}/1`);
+  const result = await request(tasksUrl);
   assert.equal(result.status, 200);
-  assert.deepEqual(await result.json(), {
-    id: 1, title: "Existing task", description: "Existing details", status: "done", created_at: "2026-01-01",
+  assert.deepEqual(await result.json(), []);
+  const archived = database.prepare("SELECT * FROM legacy_tasks WHERE id = 1").get();
+  assert.deepEqual({ ...archived }, {
+    id: 1, title: "Existing task", description: "Existing details", status: "done", created_at: "2026-01-01", source: "smart_add",
   });
+  const legacyTask = await request(`${tasksUrl}/1`);
+  assert.equal(legacyTask.status, 404);
+  await legacyTask.json();
 });
 
 test("Smart Add keeps model wording and omits a description that repeats the title", async (t) => {
@@ -381,16 +478,16 @@ test("Smart Add keeps model wording and omits a description that repeats the tit
     { title: "Buy coffee", description: "buy coffee." },
     { title: "Learn from the best", description: null },
   ];
-  const { tasksUrl } = await startTestServer(t, async (_text, _signal, multiple) =>
+  const { tasksUrl, send } = await startTaskTestServer(t, async (_text, _signal, multiple) =>
     multiple ? { tasks: drafts } : drafts[0],
   );
 
   const example = { text: "A sentence for Smart Add" };
-  const single = await sendTask(`${tasksUrl}/parse`, "POST", example);
+  const single = await send(`${tasksUrl}/parse`, "POST", example);
   assert.equal(single.status, 200);
   assert.deepEqual(await single.json(), { title: "Buy milk", description: "From Kwality" });
 
-  const batch = await sendTask(`${tasksUrl}/parse?multiple=true`, "POST", example);
+  const batch = await send(`${tasksUrl}/parse?multiple=true`, "POST", example);
   assert.equal(batch.status, 200);
   assert.deepEqual(await batch.json(), {
     tasks: [
@@ -403,69 +500,69 @@ test("Smart Add keeps model wording and omits a description that repeats the tit
 });
 
 test("GET /tasks lists tasks, filters by status, and returns pages", async (t) => {
-  const { database, tasksUrl } = await startTestServer(t);
-  const firstDone = addTask(database, "First finished task", "done");
-  const pending = addTask(database, "Unfinished task");
-  const secondDone = addTask(database, "Second finished task", "done");
+  const { database, tasksUrl, userId, request } = await startTaskTestServer(t);
+  const firstDone = addTask(database, userId, "First finished task", "done");
+  const pending = addTask(database, userId, "Unfinished task");
+  const secondDone = addTask(database, userId, "Second finished task", "done");
 
-  const all = await fetch(tasksUrl);
+  const all = await request(tasksUrl);
   assert.equal(all.status, 200);
   assert.deepEqual((await all.json()).map((task: { id: number }) => task.id), [firstDone, pending, secondDone]);
 
-  const done = await fetch(`${tasksUrl}?status=done`);
+  const done = await request(`${tasksUrl}?status=done`);
   assert.equal(done.status, 200);
   assert.deepEqual((await done.json()).map((task: { id: number }) => task.id), [firstDone, secondDone]);
 
-  const page = await fetch(`${tasksUrl}?status=done&limit=1&offset=1`);
+  const page = await request(`${tasksUrl}?status=done&limit=1&offset=1`);
   assert.equal(page.status, 200);
   assert.deepEqual((await page.json()).map((task: { id: number }) => task.id), [secondDone]);
 
-  const pastEnd = await fetch(`${tasksUrl}?offset=3`);
+  const pastEnd = await request(`${tasksUrl}?offset=3`);
   assert.equal(pastEnd.status, 200);
   assert.deepEqual(await pastEnd.json(), []);
 
   for (const query of ["status=later", "limit=0", "limit=1.5", "offset=-1"]) {
-    const invalid = await fetch(`${tasksUrl}?${query}`);
+    const invalid = await request(`${tasksUrl}?${query}`);
     assert.equal(invalid.status, 422);
     assert.ok((await invalid.json()).error);
   }
 });
 
 test("GET /tasks/{id} finds one task and returns 404 for a missing ID", async (t) => {
-  const { database, tasksUrl } = await startTestServer(t);
-  const id = addTask(database, "Buy milk");
-  const response = await fetch(`${tasksUrl}/${id}`);
+  const { database, tasksUrl, userId, request } = await startTaskTestServer(t);
+  const id = addTask(database, userId, "Buy milk");
+  const response = await request(`${tasksUrl}/${id}`);
   assert.equal(response.status, 200);
   const task = await response.json();
   assert.equal(task.id, id);
   assert.equal(task.title, "Buy milk");
 
-  const missing = await fetch(`${tasksUrl}/${id + 1}`);
+  const missing = await request(`${tasksUrl}/${id + 1}`);
   assert.equal(missing.status, 404);
   assert.deepEqual(await missing.json(), { error: "Task not found" });
 });
 
 test("PUT /tasks/{id} saves changes and preserves the task's ID and creation time", async (t) => {
-  const { database, tasksUrl } = await startTestServer(t);
-  const id = addTask(database, "Buy milk");
+  const { database, tasksUrl, userId, send } = await startTaskTestServer(t);
+  const id = addTask(database, userId, "Buy milk");
   const original = database.prepare("SELECT created_at FROM tasks WHERE id = ?").get(id);
   const update = { title: "Buy oat milk", description: "Two cartons", status: "done" };
-  const response = await sendTask(`${tasksUrl}/${id}`, "PUT", update);
+  const response = await send(`${tasksUrl}/${id}`, "PUT", update);
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { id, ...update, created_at: original?.created_at });
   assert.equal(database.prepare("SELECT status FROM tasks WHERE id = ?").get(id)?.status, "done");
 
-  const missing = await sendTask(`${tasksUrl}/${id + 1}`, "PUT", update);
+  const missing = await send(`${tasksUrl}/${id + 1}`, "PUT", update);
   assert.equal(missing.status, 404);
   assert.deepEqual(await missing.json(), { error: "Task not found" });
 });
 
 test("PATCH /tasks/{id} changes supplied fields and can clear the description", async (t) => {
-  const { database, tasksUrl } = await startTestServer(t);
-  const id = addTask(database, "Buy milk", "todo", "Two cartons");
+  const { database, tasksUrl, userId, send } = await startTaskTestServer(t);
+  const id = addTask(database, userId, "Buy milk", "todo", "Two cartons");
   const original = database.prepare("SELECT created_at FROM tasks WHERE id = ?").get(id);
   const url = `${tasksUrl}/${id}`;
-  const response = await sendTask(url, "PATCH", { status: "done" });
+  const response = await send(url, "PATCH", { status: "done" });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
     id,
@@ -475,7 +572,7 @@ test("PATCH /tasks/{id} changes supplied fields and can clear the description", 
     created_at: original?.created_at,
   });
 
-  const cleared = await sendTask(url, "PATCH", { title: "Buy oat milk", description: null });
+  const cleared = await send(url, "PATCH", { title: "Buy oat milk", description: null });
   assert.equal(cleared.status, 200);
   const updated = await cleared.json();
   assert.equal(updated.title, "Buy oat milk");
@@ -483,49 +580,49 @@ test("PATCH /tasks/{id} changes supplied fields and can clear the description", 
   assert.equal(updated.status, "done");
 
   for (const input of [{}, { title: " " }, { description: 3 }, { status: "later" }]) {
-    const invalid = await sendTask(url, "PATCH", input);
+    const invalid = await send(url, "PATCH", input);
     assert.equal(invalid.status, 422);
     assert.ok((await invalid.json()).error);
   }
   assert.equal(database.prepare("SELECT status FROM tasks WHERE id = ?").get(id)?.status, "done");
 
-  const missing = await sendTask(`${tasksUrl}/${id + 1}`, "PATCH", { status: "done" });
+  const missing = await send(`${tasksUrl}/${id + 1}`, "PATCH", { status: "done" });
   assert.equal(missing.status, 404);
   assert.deepEqual(await missing.json(), { error: "Task not found" });
 });
 
 test("DELETE /tasks/{id} removes only the requested task and returns an empty 204", async (t) => {
-  const { database, tasksUrl } = await startTestServer(t);
-  const id = addTask(database, "Buy milk");
-  const otherId = addTask(database, "Read a chapter");
-  const response = await fetch(`${tasksUrl}/${id}`, { method: "DELETE" });
+  const { database, tasksUrl, userId, request } = await startTaskTestServer(t);
+  const id = addTask(database, userId, "Buy milk");
+  const otherId = addTask(database, userId, "Read a chapter");
+  const response = await request(`${tasksUrl}/${id}`, { method: "DELETE" });
   assert.equal(response.status, 204);
   assert.equal(await response.text(), "");
   assert.deepEqual(database.prepare("SELECT id FROM tasks ORDER BY id").all().map((task) => task.id), [otherId]);
 
-  const missing = await fetch(`${tasksUrl}/${id}`, { method: "DELETE" });
+  const missing = await request(`${tasksUrl}/${id}`, { method: "DELETE" });
   assert.equal(missing.status, 404);
   assert.deepEqual(await missing.json(), { error: "Task not found" });
 });
 
 test("Task routes support HEAD and return 405 with Allow for unsupported methods", async (t) => {
-  const { database, tasksUrl } = await startTestServer(t);
-  const id = addTask(database, "Buy milk");
+  const { database, tasksUrl, userId, request } = await startTaskTestServer(t);
+  const id = addTask(database, userId, "Buy milk");
   const taskUrl = `${tasksUrl}/${id}`;
 
   for (const url of [tasksUrl, taskUrl]) {
-    const head = await fetch(url, { method: "HEAD" });
+    const head = await request(url, { method: "HEAD" });
     assert.equal(head.status, 200);
     assert.equal(head.headers.get("content-type"), "application/json");
     assert.equal(await head.text(), "");
   }
 
-  const collection = await fetch(tasksUrl, { method: "PUT" });
+  const collection = await request(tasksUrl, { method: "PUT" });
   assert.equal(collection.status, 405);
   assert.equal(collection.headers.get("allow"), "GET, HEAD, POST");
   assert.deepEqual(await collection.json(), { error: "Method not allowed" });
 
-  const item = await fetch(taskUrl, { method: "POST" });
+  const item = await request(taskUrl, { method: "POST" });
   assert.equal(item.status, 405);
   assert.equal(item.headers.get("allow"), "GET, HEAD, PUT, PATCH, DELETE");
   assert.deepEqual(await item.json(), { error: "Method not allowed" });

@@ -11,7 +11,7 @@ npm ci
 npm start
 ```
 
-Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in your browser. Add a task with a title and an optional description. Use the buttons to mark a task done, delete it, or filter the list by status. The page updates without reloading.
+Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) to see the tracker page. Use the PowerShell or curl examples below to sign in and work with your private tasks from the command line.
 
 The app creates `tasks.sqlite` on first start and stores your tasks there across restarts.
 
@@ -44,6 +44,14 @@ Invoke-RestMethod -Method Post -Uri "$api/auth/login" -ContentType 'application/
 Invoke-RestMethod -Uri "$api/auth/me" -WebSession $trackerSession
 ```
 
+## Private tasks and existing data
+
+Every `/tasks` route requires a valid session, including Smart Add. The server reads the account ID from that session and uses it as `user_id` when creating a task or looking one up. Without a session, the API returns `401`. A task owned by another account returns the same `404` as a missing task, which keeps its existence private.
+
+On the first start after upgrading from the single-user version, SQLite renames the old task table to `legacy_tasks` in the same file. New accounts start with empty task lists. The archive is kept locally and is outside the task API. Existing accounts and sessions carry over.
+
+`SameSite=Lax` keeps the session cookie off cross-site form `POST` requests. This helps stop another website from making authenticated changes, such as signing you out, on your behalf.
+
 ## Smart Add
 
 Create a Groq API key in the [Groq console](https://console.groq.com/). In the project folder, create a file named `.env` next to `package.json` and add this line with your own key:
@@ -56,12 +64,14 @@ The server reads the key from `process.env.GROQ_API_KEY`. Git ignores `.env`. Re
 
 Enter a sentence such as **Buy milk from the market and call the plumber about the kitchen sink leak** in **Smart Add**, then click **Add with AI**. The tracker asks Groq's GPT-OSS 20B model for up to five tasks in a fixed JSON format. The prompt explains how to divide the sentence into titles and descriptions. Zod checks each suggestion, and the server drops any description that just repeats its title. Tasks saved from a validated Groq suggestion get an **AI** badge.
 
-If the key is missing, the model fails to respond, or the reply is invalid, Smart Add saves your original sentence as a regular task without an AI badge. Older Smart Add tasks also display without a badge because the previous format grouped Groq suggestions and fallbacks together. The server allows up to five seconds for the Groq call.
+If the key is missing, the model fails to respond, or the reply is invalid, Smart Add saves your original sentence as a regular task without an AI badge. The server allows up to five seconds for the Groq call.
 
-To inspect a suggestion in PowerShell before saving it, run:
+With the PowerShell session from the login example, inspect a suggestion before saving it:
 
 ```powershell
-'{"text":"Buy milk from the market and call the plumber about the kitchen sink leak"}' | curl.exe -i --json '@-' 'http://127.0.0.1:8000/tasks/parse?multiple=true'
+$text = '{"text":"Buy milk from the market and call the plumber about the kitchen sink leak"}'
+$reply = Invoke-WebRequest -Method Post -Uri "$api/tasks/parse?multiple=true" -ContentType 'application/json' -Body $text -WebSession $trackerSession
+$reply.Content
 ```
 
 The server logs the Groq call time in milliseconds. The parse response also includes it in the `Server-Timing` header, for example `groq;dur=318`.
@@ -86,7 +96,7 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 
 Creating or replacing a single task requires a non-empty `title`. An omitted `description` becomes `null`, and an omitted `status` becomes `todo`. Status must be `todo`, `in_progress`, or `done`. SQLite assigns `id` and `created_at` when it creates the task.
 
-After a successful parse, the server keeps the validated suggestions for up to five minutes and returns a one-use code in the `Smart-Add-Token` header. Send `{"smartAddToken":"..."}` to `POST /tasks` to save the exact suggestions the server kept. The server assigns `source: "smart_add"` in the saved task response. A single task returns `201` with its address in `Location`. Several tasks are saved together and return `201` with `{tasks: [...]}`.
+After a successful parse, the server keeps the validated suggestions for up to five minutes and returns a one-use code in the `Smart-Add-Token` header. The same account can send `{"smartAddToken":"..."}` to `POST /tasks` to save those suggestions. The server assigns `source: "smart_add"` in the saved task response. A single task returns `201` with its address in `Location`. Several tasks are saved together and return `201` with `{tasks: [...]}`.
 
 `PATCH` accepts any combination of `title`, `description`, and `status`, with at least one field required. Omitted fields keep their current values. Send `{"description":null}` to clear a description. Both update methods keep the task's ID and creation time.
 
@@ -98,13 +108,17 @@ A missing task or unknown path returns `404`. Using an unsupported method on a t
 
 ## Try it with curl in PowerShell
 
-Create a task and look for `201 Created` and a `Location` header. Use the ID from that header in the next commands, where the example uses `1`.
+Log in with your account and save the cookie to a temporary file. When you create a task, look for `201 Created` and a `Location` header. Use the ID from that header in the next commands, where the example uses `1`.
 
 ```powershell
-'{"title":"Buy milk","description":"Two cartons"}' | curl.exe -i --json '@-' http://127.0.0.1:8000/tasks
-curl.exe -i http://127.0.0.1:8000/tasks/1
-'{"status":"done"}' | curl.exe -i -X PATCH --json '@-' http://127.0.0.1:8000/tasks/1
-curl.exe -i 'http://127.0.0.1:8000/tasks?status=done&limit=2&offset=0'
+$api = 'http://127.0.0.1:8000'
+$cookies = Join-Path ([IO.Path]::GetTempPath()) 'tracker-session.txt'
+'{"email":"learner@example.com","password":"learning-only-passphrase"}' | curl.exe -i --cookie-jar $cookies --json '@-' "$api/auth/login"
+'{"title":"Buy milk","description":"Two cartons"}' | curl.exe -i --cookie $cookies --json '@-' "$api/tasks"
+curl.exe -i --cookie $cookies "$api/tasks/1"
+'{"status":"done"}' | curl.exe -i --cookie $cookies -X PATCH --json '@-' "$api/tasks/1"
+curl.exe -i --cookie $cookies "$api/tasks?status=done&limit=2&offset=0"
+curl.exe -i --cookie $cookies -X POST "$api/auth/logout"
 ```
 
 ## Run the tests

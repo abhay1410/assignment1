@@ -17,7 +17,7 @@ export function runTaskTransaction<T>(database: DatabaseSync, work: () => T): T 
 }
 
 export function openTaskDatabase(path: string | URL) {
-  const database = new DatabaseSync(path);
+  const database = new DatabaseSync(path, { enableForeignKeyConstraints: true });
   try {
     database.exec("PRAGMA busy_timeout = 5000");
     runTaskTransaction(database, () => {
@@ -36,21 +36,30 @@ export function openTaskDatabase(path: string | URL) {
         );
 
         CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions (expires_at);
+      `);
 
+      const existingTaskColumns = database.prepare("PRAGMA table_info(tasks)").all();
+      if (existingTaskColumns.length && !existingTaskColumns.some((column) => column.name === "user_id")) {
+        database.exec("ALTER TABLE tasks RENAME TO legacy_tasks");
+      }
+
+      database.exec(`
         CREATE TABLE IF NOT EXISTS tasks (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           title TEXT NOT NULL,
           description TEXT,
           status TEXT NOT NULL DEFAULT 'todo'
             CHECK (status IN ('todo', 'in_progress', 'done')),
           created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
           ${aiGeneratedColumn}
-        )
+        );
+
+        CREATE INDEX IF NOT EXISTS tasks_by_owner ON tasks (user_id, id);
       `);
 
       const columns = database.prepare("PRAGMA table_info(tasks)").all();
       if (!columns.some((column) => column.name === "ai_generated")) {
-        // The legacy source column recorded both Groq results and fallbacks.
         database.exec(`ALTER TABLE tasks ADD COLUMN ${aiGeneratedColumn}`);
       }
     });
