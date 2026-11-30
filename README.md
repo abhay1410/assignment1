@@ -7,6 +7,7 @@ A web app and REST API for saving and managing personal tasks. It uses TypeScrip
 Use Node.js 24 or newer. From the project directory, run:
 
 ```powershell
+npm ci
 npm start
 ```
 
@@ -14,7 +15,29 @@ Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) in your browser. Add a tas
 
 The app creates `tasks.sqlite` on first start and stores your tasks there across restarts.
 
-![Task Tracker with the new-task form, status filters, and four example tasks](docs/task-tracker.png)
+![Task Tracker with the Smart Add box, manual form, status filters, and tasks marked with an AI badge](docs/task-tracker.png)
+
+## Smart Add
+
+Create a Groq API key in the [Groq console](https://console.groq.com/). In the project folder, create a file named `.env` next to `package.json` and add this line with your own key:
+
+```dotenv
+GROQ_API_KEY=your_key_here
+```
+
+The server reads the key from `process.env.GROQ_API_KEY`. Git ignores `.env`. Restart the server after adding or changing the key.
+
+Enter a sentence such as **Buy milk from the market and call the plumber about the kitchen sink leak** in **Smart Add**, then click **Add with AI**. The tracker sends the sentence to Groq's GPT-OSS 20B model and asks for up to five tasks in a fixed JSON format. Zod checks each title and description, and the tracker removes repeated wording before saving. Tasks added this way have an **AI** badge, so you can spot them after a refresh.
+
+If the key is missing, the model fails to respond, or the reply is invalid, Smart Add saves your original sentence as one task. The server allows up to five seconds for the Groq call. The manual form also works without a key.
+
+To inspect a suggestion in PowerShell before saving it, run:
+
+```powershell
+'{"text":"Buy milk from the market and call the plumber about the kitchen sink leak"}' | curl.exe -i --json '@-' 'http://127.0.0.1:8000/tasks/parse?multiple=true'
+```
+
+The server logs the Groq call time in milliseconds. The parse response also includes it in the `Server-Timing` header, for example `groq;dur=318`.
 
 ## Endpoints
 
@@ -22,6 +45,7 @@ The app creates `tasks.sqlite` on first start and stores your tasks there across
 | --- | --- | --- |
 | `GET` | `/` | Open the task tracker web page. |
 | `POST` | `/tasks` | Create a task. Returns `201` with the new task and its address in `Location`. |
+| `POST` | `/tasks/parse` | Send `{text}` and get a suggested `{title, description}`. Add `?multiple=true` to get `{tasks: [...]}`. |
 | `GET` | `/tasks` | List tasks in ID order. Returns `200` with an array. |
 | `GET` | `/tasks/{id}` | Read one task. Returns `200` with the task. |
 | `PUT` | `/tasks/{id}` | Replace the task's editable fields. Returns `200` with the updated task. |
@@ -29,7 +53,9 @@ The app creates `tasks.sqlite` on first start and stores your tasks there across
 | `DELETE` | `/tasks/{id}` | Delete a task. Returns `204` with an empty body. |
 | `HEAD` | `/tasks` or `/tasks/{id}` | Get the status and headers for the corresponding `GET` request. |
 
-`POST` and `PUT` require a non-empty `title`. An omitted `description` becomes `null`, and an omitted `status` becomes `todo`. Status must be `todo`, `in_progress`, or `done`. SQLite assigns `id` and `created_at` when it creates the task.
+Creating or replacing a single task requires a non-empty `title`. An omitted `description` becomes `null`, and an omitted `status` becomes `todo`. Status must be `todo`, `in_progress`, or `done`. SQLite assigns `id` and `created_at` when it creates the task.
+
+Parsing prepares task fields for a separate save request. The browser saves single suggestions through `POST /tasks` with `source: "smart_add"`. To save several suggestions together, it sends `{source: "smart_add", tasks: [...]}` to the same endpoint and receives `201` with the saved tasks. The database saves the whole group together.
 
 `PATCH` accepts any combination of `title`, `description`, and `status`, with at least one field required. Omitted fields keep their current values. Send `{"description":null}` to clear a description. Both update methods keep the task's ID and creation time.
 
@@ -52,4 +78,4 @@ curl.exe -i 'http://127.0.0.1:8000/tasks?status=done&limit=2&offset=0'
 
 ## Run the tests
 
-Run `npm test` from the project directory. The tests use Node's built-in test runner and create a fresh temporary database for each test.
+Run `npm test` from the project directory. The tests use temporary databases and simulated model replies, so a Groq key is optional.

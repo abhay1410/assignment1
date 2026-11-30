@@ -82,6 +82,16 @@ h1 {
 .tasks { flex: 1; min-width: 0; }
 h2 { font-size: 1.375rem; line-height: 1.25; letter-spacing: -.025em; }
 
+.smart-add {
+  display: grid;
+  gap: .75rem;
+  margin-bottom: 1.5rem;
+  padding-bottom: 1.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.smart-add-status { color: var(--muted); font-size: .9375rem; }
+
 #task-form {
   display: flex;
   flex-direction: column;
@@ -124,6 +134,9 @@ textarea { resize: vertical; }
 .add-button span { font-size: 1.25em; line-height: 1; }
 .add-button:hover:not(:disabled) { background: var(--primary-hover); }
 .add-button:disabled { opacity: .7; }
+
+.smart-add-button { color: var(--primary); background: #f1edff; }
+.smart-add-button:hover:not(:disabled) { background: #e8e0ff; }
 
 .tasks-header {
   display: flex;
@@ -192,7 +205,9 @@ textarea { resize: vertical; }
 .task-description { color: var(--muted); margin-top: .2rem; white-space: pre-wrap; }
 .task-card[data-status="done"] .task-title { color: var(--muted); text-decoration: line-through; }
 
-.status-label {
+.task-labels { display: flex; flex-wrap: wrap; gap: .375rem; }
+
+.status-label, .ai-badge {
   display: inline-block;
   padding: .075rem .5rem;
   border-radius: 1rem;
@@ -204,6 +219,7 @@ textarea { resize: vertical; }
 
 [data-status="in_progress"] .status-label { color: #744b08; background: #fff1cf; }
 [data-status="done"] .status-label { color: #176446; background: #e3f5eb; }
+.ai-badge { color: var(--primary); background: #eee9ff; }
 .task-actions { display: flex; flex: 0 0 auto; gap: .375rem; }
 .text-button { background: #f1edff; color: var(--primary); }
 .text-button:hover:not(:disabled) { background: #e8e0ff; }

@@ -19,9 +19,16 @@
       </header>
 
       <div class="workspace">
-        <section class="panel compose" aria-labelledby="new-task-heading">
+        <section class="panel compose" aria-label="Add tasks">
+          <form id="smart-add-form" class="smart-add" aria-labelledby="smart-add-heading" novalidate>
+            <h2 id="smart-add-heading"><label for="smart-add-text">Smart Add</label></h2>
+            <input id="smart-add-text" name="text" placeholder="e.g. Call the plumber" maxlength="2000" required>
+            <button class="add-button smart-add-button" type="submit">Add with AI</button>
+            <p id="smart-add-status" class="smart-add-status" role="status" hidden></p>
+            <p id="smart-add-error" class="error" role="alert" hidden></p>
+          </form>
           <h2 id="new-task-heading">New task</h2>
-          <form id="task-form" novalidate>
+          <form id="task-form" aria-labelledby="new-task-heading" novalidate>
             <div class="field">
               <label for="title">Title</label>
               <input id="title" name="title" placeholder="e.g. Plan next week" required>
@@ -65,7 +72,10 @@
     <template id="task-template">
       <li class="task-card">
         <div class="task-content">
-          <span class="status-label"></span>
+          <div class="task-labels">
+            <span class="status-label"></span>
+            <span class="ai-badge" title="Added with Smart Add" hidden>AI</span>
+          </div>
           <h3 class="task-title"></h3>
           <p class="task-description"></p>
         </div>

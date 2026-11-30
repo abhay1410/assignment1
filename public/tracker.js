@@ -9,6 +9,11 @@ const titleInput = document.querySelector("#title");
 const descriptionInput = document.querySelector("#description");
 const addButton = form.querySelector("button[type=submit]");
 const formError = document.querySelector("#form-error");
+const smartForm = document.querySelector("#smart-add-form");
+const smartInput = document.querySelector("#smart-add-text");
+const smartButton = smartForm.querySelector("button[type=submit]");
+const smartStatus = document.querySelector("#smart-add-status");
+const smartError = document.querySelector("#smart-add-error");
 const filters = document.querySelector("#filters");
 const tasksHeading = document.querySelector("#tasks-heading");
 const list = document.querySelector("#task-list");
@@ -66,6 +71,7 @@ function selectStatus(status) {
 function setMutating(value) {
   mutating = value;
   addButton.disabled = value;
+  smartButton.disabled = value;
   for (const button of list.querySelectorAll("button")) {
     const completed = button.dataset.action === "complete" && button.closest("li").dataset.status === "done";
     button.disabled = value || completed;
@@ -79,6 +85,7 @@ function renderTasks(tasks) {
     card.dataset.id = task.id;
     card.dataset.status = task.status;
     card.querySelector(".status-label").textContent = statusLabels[task.status];
+    card.querySelector(".ai-badge").hidden = task.source !== "smart_add";
     card.querySelector(".task-title").textContent = task.title;
 
     const description = card.querySelector(".task-description");
@@ -140,6 +147,69 @@ filters.addEventListener("click", (event) => {
 
 document.querySelector("#retry").addEventListener("click", () => loadTasks());
 
+function refreshAfterCreate(task) {
+  const switchToAll = Boolean(activeStatus && activeStatus !== task.status);
+  if (switchToAll) selectStatus("");
+  return loadTasks({ clearList: switchToAll });
+}
+
+smartInput.addEventListener("input", () => {
+  smartInput.removeAttribute("aria-invalid");
+  smartInput.removeAttribute("aria-describedby");
+  showMessage(smartStatus);
+  showMessage(smartError);
+});
+
+smartForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (mutating) return;
+
+  const text = smartInput.value.trim();
+  showMessage(smartStatus);
+  if (!text || text.length > smartInput.maxLength) {
+    smartInput.setAttribute("aria-invalid", "true");
+    smartInput.setAttribute("aria-describedby", "smart-add-error");
+    showMessage(smartError, text ? "Use 2,000 characters or fewer." : "Enter a sentence to add a task.");
+    smartInput.focus();
+    return;
+  }
+
+  showMessage(smartError);
+  showMessage(smartStatus, "Preparing your task…");
+  setMutating(true);
+  smartInput.readOnly = true;
+  let usedFallback = false;
+  try {
+    const drafts = await requestTasks("/tasks/parse?multiple=true", { method: "POST", body: { text } })
+      .then(({ tasks }) => {
+        if (!Array.isArray(tasks) || tasks.length === 0) throw new Error("No parsed tasks were returned.");
+        return tasks;
+      })
+      .catch(() => {
+        usedFallback = true;
+        return [{ title: text, description: null }];
+      });
+    const single = drafts.length === 1;
+    const body = single
+      ? { ...drafts[0], source: "smart_add" }
+      : { tasks: drafts, source: "smart_add" };
+    const saved = await requestTasks("/tasks", { method: "POST", body });
+    smartForm.reset();
+    const addedMessage = single
+      ? "Added a task suggested by Groq."
+      : `Added ${drafts.length} tasks suggested by Groq.`;
+    showMessage(smartStatus, usedFallback ? "Saved your original sentence." : addedMessage);
+    await refreshAfterCreate(single ? saved : saved.tasks[0]);
+  } catch (error) {
+    showMessage(smartStatus);
+    showMessage(smartError, `Could not add task. ${error.message}`);
+  } finally {
+    smartInput.readOnly = false;
+    setMutating(false);
+    if (document.activeElement === document.body) smartInput.focus();
+  }
+});
+
 titleInput.addEventListener("input", () => {
   if (titleInput.hasAttribute("aria-invalid")) {
     titleInput.removeAttribute("aria-invalid");
@@ -171,9 +241,7 @@ form.addEventListener("submit", async (event) => {
       body: { title, description: descriptionInput.value.trim() || null },
     });
     form.reset();
-    const switchToAll = Boolean(activeStatus && activeStatus !== task.status);
-    if (switchToAll) selectStatus("");
-    await loadTasks({ clearList: switchToAll });
+    await refreshAfterCreate(task);
     if (document.activeElement === document.body) titleInput.focus();
   } catch (error) {
     showMessage(formError, `Could not add task. ${error.message}`);
