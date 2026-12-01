@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import { compare, hash, truncates } from "bcryptjs";
 import { z } from "zod";
+import type { TaskDatabase } from "./database.ts";
 
 const accountEmail = z.string().trim().toLowerCase().max(254).pipe(z.email());
 
@@ -19,22 +19,23 @@ const bcryptCost = 12;
 // A missing account still goes through a bcrypt comparison.
 const dummyPasswordHash = hash(randomBytes(32).toString("hex"), bcryptCost);
 
-export function createAccountStore(database: DatabaseSync) {
-  const insertUser = database.prepare(`
+export function createAccountStore(database: TaskDatabase) {
+  const insertUser = `
     INSERT INTO users (email, password_hash)
-    VALUES (?, ?)
+    VALUES ($1, $2)
     ON CONFLICT(email) DO NOTHING
     RETURNING id, email, created_at
-  `);
-  const findUser = database.prepare("SELECT id, email, password_hash, created_at FROM users WHERE email = ?");
+  `;
+  const findUser = "SELECT id, email, password_hash, created_at FROM users WHERE email = $1";
 
   return {
     async signup(email: string, password: string) {
       const passwordHash = await hash(password, bcryptCost);
-      return insertUser.get(email, passwordHash);
+      const [user] = await database.query(insertUser, [email, passwordHash]);
+      return user;
     },
     async login(email: string, password: string) {
-      const user = findUser.get(email);
+      const [user] = await database.query(findUser, [email]);
       const fallbackHash = await dummyPasswordHash;
       const hashToCompare = typeof user?.password_hash === "string" ? user.password_hash : fallbackHash;
       const matches = await compare(password, hashToCompare);

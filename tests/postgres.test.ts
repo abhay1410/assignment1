@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { test } from "node:test";
+import { createTaskServer } from "../app.ts";
+import { openPostgresDatabase } from "../postgres.ts";
+
+type Request = (path: string, options?: RequestInit) => Promise<Response>;
+
+async function withServer<T>(connectionString: string, run: (request: Request) => Promise<T>) {
+  const database = await openPostgresDatabase(connectionString);
+  const server = createTaskServer(database, async () => ({ tasks: [
+    { title: "Call the plumber", description: "About the kitchen sink leak." },
+    { title: "Buy milk", description: null },
+  ] }));
+  try {
+    const listening = once(server, "listening");
+    server.listen(0, "127.0.0.1");
+    await listening;
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    return await run((path, options) => fetch(`http://127.0.0.1:${address.port}${path}`, options));
+  } finally {
+    try {
+      if (server.listening) {
+        await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      }
+    } finally {
+      await database.close();
+    }
+  }
+}
+
+function json(method: string, body: object, cookie?: string) {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (cookie) headers.set("Cookie", cookie);
+  return { method, headers, body: JSON.stringify(body) };
+}
+
+const connectionString = process.env.TEST_DATABASE_URL;
+
+test("PostgreSQL preserves an account, session, and tasks across app restarts", { skip: !connectionString }, async () => {
+  assert.ok(connectionString);
+  const email = `postgres-check-${randomUUID()}@example.com`;
+  const credentials = { email, password: "postgres-check-password" };
+  let accountCreated = false;
+
+  try {
+    const saved = await withServer(connectionString, async (request) => {
+      const signup = await request("/auth/signup", json("POST", credentials));
+      assert.equal(signup.status, 201);
+      accountCreated = true;
+      await signup.body?.cancel();
+
+      const login = await request("/auth/login", json("POST", credentials));
+      assert.equal(login.status, 200);
+      const cookie = login.headers.get("set-cookie")?.split(";", 1)[0];
+      assert.ok(cookie);
+      await login.body?.cancel();
+
+      const created = await request("/tasks", json("POST", { title: "Keep this task", description: "Saved to PostgreSQL" }, cookie));
+      assert.equal(created.status, 201);
+      const task = await created.json();
+      const updated = await request(`/tasks/${task.id}`, json("PATCH", { status: "done" }, cookie));
+      assert.equal(updated.status, 200);
+      assert.equal((await updated.json()).description, task.description);
+
+      const parsed = await request("/tasks/parse?multiple=true", json("POST", { text: "Call the plumber and buy milk" }, cookie));
+      assert.equal(parsed.status, 200);
+      const smartAddToken = parsed.headers.get("smart-add-token");
+      assert.ok(smartAddToken);
+      await parsed.body?.cancel();
+      const saveSuggestions = () => request("/tasks", json("POST", { smartAddToken }, cookie));
+      const responses = await Promise.all([saveSuggestions(), saveSuggestions()]);
+      assert.deepEqual(responses.map((response) => response.status).sort(), [201, 409]);
+      await Promise.all(responses.map((response) => response.body?.cancel()));
+      return { cookie, task };
+    });
+
+    await withServer(connectionString, async (request) => {
+      const headers = { Cookie: saved.cookie };
+      const owner = await request("/auth/me", { headers });
+      assert.equal(owner.status, 200);
+      assert.equal((await owner.json()).email, email);
+
+      const allTasks = await request("/tasks", { headers });
+      assert.equal(allTasks.status, 200);
+      const tasks = await allTasks.json();
+      assert.deepEqual(tasks.map((task: { title: string }) => task.title), ["Keep this task", "Call the plumber", "Buy milk"]);
+      assert.equal(tasks[1].source, "smart_add");
+      assert.equal(tasks[1].description, "About the kitchen sink leak.");
+
+      const finished = await request("/tasks?status=done&limit=1&offset=0", { headers });
+      assert.equal(finished.status, 200);
+      assert.deepEqual(await finished.json(), [{ ...saved.task, status: "done" }]);
+    });
+  } finally {
+    if (accountCreated) {
+      const database = await openPostgresDatabase(connectionString);
+      try {
+        await database.query("DELETE FROM users WHERE email = $1", [email]);
+      } finally {
+        await database.close();
+      }
+    }
+  }
+});

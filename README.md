@@ -1,12 +1,12 @@
 # Personal Task Tracker
 
-A web app and REST API for saving and managing personal tasks. It uses TypeScript, Node.js, and SQLite on the server and plain HTML, CSS, and JavaScript in the browser.
+A web app and REST API for saving and managing personal tasks. The TypeScript and Node.js server uses SQLite locally and supports PostgreSQL for hosted deployments. The browser uses plain HTML, CSS, and JavaScript.
 
 ## Live demo
 
 [Open the Task Tracker](https://abhay1410-task-tracker.onrender.com/). Create an account, sign in, and add a task. The [health check](https://abhay1410-task-tracker.onrender.com/healthz) is also public.
 
-Render’s Free plan can take about a minute to wake after 15 minutes without traffic. The SQLite file is cleared when Render puts the app to sleep, restarts it, or redeploys it, so demo accounts and tasks are temporary. [Render Free plan limits](https://render.com/docs/free#free-web-services)
+Render’s Free plan can take about a minute to wake after 15 minutes without traffic. With hosted PostgreSQL configured, the database stores accounts and tasks independently of the Render container, so they survive its redeploys and restarts. [Render Free plan limits](https://render.com/docs/free#free-web-services)
 
 ## Run it locally
 
@@ -38,6 +38,7 @@ The image uses Node.js 24 on Alpine Linux and runs as the unprivileged `node` us
 | --- | --- |
 | `HOST` | Address Node listens on. Defaults to `127.0.0.1` locally and `0.0.0.0` in Docker. |
 | `PORT` | Port Node listens on. Defaults to `8000` and can be set by the host. |
+| `DATABASE_URL` | PostgreSQL connection URL. Set it privately in Render to use hosted storage. |
 | `TASKS_DB_PATH` | SQLite file path. Docker defaults to `/app/data/tasks.sqlite`. |
 | `COOKIE_SECURE` | Set to `1` for HTTPS deployments so browsers only send the session cookie over a secure connection. |
 | `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
@@ -50,9 +51,15 @@ The [Render Blueprint](render.yaml) builds the Dockerfile from `main` on the Fre
 
 Render is connected to the GitHub repository and uses **On Commit** for `main`. A push to `main` triggers a new Docker deployment. The **Deploys** page shows the commit, what triggered the deploy, and whether it went live. [Render deployment docs](https://render.com/docs/deploys#automatic-deploys)
 
+### Set up persistent storage
+
+Create a Neon Free PostgreSQL project and copy its TLS-enabled connection URL from the **Connect** dialog. In Render, open the tracker service’s **Environment** tab and add the URL as the `DATABASE_URL` secret. Apply it on the next deploy. The server creates its tables on first start and logs `Task database: PostgreSQL` when it is ready. [Connect to Neon](https://neon.com/docs/connect/connect-from-any-app) · [Render environment variables](https://render.com/docs/configure-environment-variables)
+
+The first switch from hosted SQLite starts with an empty PostgreSQL database. Create a live account after that deploy. Local development continues to use its own `tasks.sqlite` file by default.
+
 ## Create an account
 
-`POST /auth/signup` accepts an email and password and returns `201` with the new account's ID, email, and creation time. The server trims and lowercases email addresses. Passwords must have at least eight characters and fit within bcrypt's 72-byte UTF-8 limit. SQLite stores a salted bcrypt hash with cost 12.
+`POST /auth/signup` accepts an email and password and returns `201` with the new account's ID, email, and creation time. The server trims and lowercases email addresses. Passwords must have at least eight characters and fit within bcrypt's 72-byte UTF-8 limit. The database stores a salted bcrypt hash with cost 12.
 
 ```powershell
 '{"email":"learner@example.com","password":"learning-only-passphrase"}' | curl.exe -i --json '@-' http://127.0.0.1:8000/auth/signup
@@ -62,7 +69,7 @@ An email already in use returns `409`. Invalid signup fields return `422`.
 
 ## Log in and check your session
 
-`POST /auth/login` checks the password with bcrypt and returns `200` with the signed-in account. The `Set-Cookie` response header contains a random session ID. SQLite records its hash, the account ID, and a 24-hour expiry. The browser sends the cookie back on eligible requests. Use `GET /auth/me` to check which account is signed in and `POST /auth/logout` to revoke the session.
+`POST /auth/login` checks the password with bcrypt and returns `200` with the signed-in account. The `Set-Cookie` response header contains a random session ID. The database records its hash, the account ID, and a 24-hour expiry. The browser sends the cookie back on eligible requests. Use `GET /auth/me` to check which account is signed in and `POST /auth/logout` to revoke the session.
 
 The cookie uses `HttpOnly` to keep it out of browser scripts and `SameSite=Lax` to restrict it on cross-site requests. Set `COOKIE_SECURE=1` when serving the app over HTTPS so the browser sends the cookie only over a secure connection. Leave this setting unset for local HTTP.
 
@@ -131,7 +138,7 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | `DELETE` | `/tasks/{id}` | Delete a task. Returns `204` with an empty body. |
 | `HEAD` | `/tasks` or `/tasks/{id}` | Get the status and headers for the corresponding `GET` request. |
 
-Creating or replacing a single task requires a non-empty `title`. An omitted `description` becomes `null`, and an omitted `status` becomes `todo`. Status must be `todo`, `in_progress`, or `done`. SQLite assigns `id` and `created_at` when it creates the task.
+Creating or replacing a single task requires a non-empty `title`. An omitted `description` becomes `null`, and an omitted `status` becomes `todo`. Status must be `todo`, `in_progress`, or `done`. The database assigns `id` and `created_at` when it creates the task.
 
 After a successful parse, the server keeps the validated suggestions for up to five minutes and returns a one-use code in the `Smart-Add-Token` header. The same account can send `{"smartAddToken":"..."}` to `POST /tasks` to save those suggestions. The server assigns `source: "smart_add"` in the saved task response. A single task returns `201` with its address in `Location`. Several tasks are saved together and return `201` with `{tasks: [...]}`.
 
@@ -160,4 +167,4 @@ curl.exe -i --cookie $cookies -X POST "$api/auth/logout"
 
 ## Run the tests
 
-Run `npm test` from the project directory. The tests use temporary databases and simulated model replies, so a Groq key is optional.
+Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart.

@@ -9,11 +9,11 @@ import { test, type TestContext } from "node:test";
 import { compare } from "bcryptjs";
 import { createLoginRateLimiter } from "../accounts.ts";
 import { createTaskServer } from "../app.ts";
-import { openTaskDatabase } from "../database.ts";
+import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
 import type { TaskParser } from "../smart-add.ts";
 
 async function startTestServer(t: TestContext, parseTask?: TaskParser, database = openTaskDatabase(":memory:"), secureCookies = false) {
-  const server = createTaskServer(database, parseTask, secureCookies);
+  const server = createTaskServer(useSqliteDatabase(database), parseTask, secureCookies);
   t.after(async () => {
     try {
       if (server.listening) {
@@ -134,7 +134,7 @@ test("POST /auth/signup normalizes email and stores salted bcrypt hashes", async
   assert.equal(hashes.length, 2);
   assert.notEqual(hashes[0], hashes[1]);
   for (const stored of hashes) {
-    assert.equal(typeof stored, "string");
+    assert.ok(typeof stored === "string");
     assert.match(stored, /^\$2b\$12\$/);
     assert.equal(await compare(password, stored), true);
   }

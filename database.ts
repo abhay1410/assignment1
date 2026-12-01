@@ -1,4 +1,14 @@
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+
+export type SqlValue = string | number | null;
+export type DatabaseRow = Record<string, unknown>;
+export type SqlStatement = { sql: string; values?: SqlValue[] };
+
+export interface TaskDatabase {
+  query(sql: string, values?: SqlValue[]): Promise<DatabaseRow[]>;
+  transaction(statements: SqlStatement[]): Promise<DatabaseRow[][]>;
+  close(): void | Promise<void>;
+}
 
 const aiGeneratedColumn = "ai_generated INTEGER NOT NULL DEFAULT 0 CHECK (ai_generated IN (0, 1))";
 
@@ -14,6 +24,33 @@ export function runTaskTransaction<T>(database: DatabaseSync, work: () => T): T 
     }
     throw error;
   }
+}
+
+export function useSqliteDatabase(database: DatabaseSync): TaskDatabase {
+  const prepared = new Map<string, StatementSync>();
+
+  function query(sql: string, values: SqlValue[] = []) {
+    let statement = prepared.get(sql);
+    if (!statement) {
+      statement = database.prepare(sql);
+      prepared.set(sql, statement);
+    }
+    // SQLite can bind the same $1, $2, ... placeholders used by PostgreSQL by name.
+    const parameters = Object.fromEntries(values.map((value, index) => [`$${index + 1}`, value]));
+    return statement.all(parameters);
+  }
+
+  return {
+    async query(sql, values) {
+      return query(sql, values);
+    },
+    async transaction(statements) {
+      return runTaskTransaction(database, () => statements.map(({ sql, values }) => query(sql, values)));
+    },
+    close() {
+      database.close();
+    },
+  };
 }
 
 export function openTaskDatabase(path: string | URL) {

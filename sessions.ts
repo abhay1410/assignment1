@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { DatabaseSync } from "node:sqlite";
-import { runTaskTransaction } from "./database.ts";
+import type { SqlStatement, TaskDatabase } from "./database.ts";
 
 const cookieName = "tracker_session";
 const sessionAgeSeconds = 24 * 60 * 60;
@@ -21,15 +20,15 @@ function readSessionHash(request: IncomingMessage) {
   }
 }
 
-export function createSessionStore(database: DatabaseSync, secureCookies: boolean) {
-  const insertSession = database.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)");
-  const findSession = database.prepare(`
+export function createSessionStore(database: TaskDatabase, secureCookies: boolean) {
+  const insertSession = "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)";
+  const findSession = `
     SELECT users.id, users.email, users.created_at
     FROM sessions JOIN users ON users.id = sessions.user_id
-    WHERE sessions.token_hash = ? AND sessions.expires_at > ?
-  `);
-  const deleteSession = database.prepare("DELETE FROM sessions WHERE token_hash = ? AND expires_at > ?");
-  const deleteExpired = database.prepare("DELETE FROM sessions WHERE expires_at <= ?");
+    WHERE sessions.token_hash = $1 AND sessions.expires_at > $2
+  `;
+  const deleteSession = "DELETE FROM sessions WHERE token_hash = $1 AND expires_at > $2 RETURNING token_hash";
+  const deleteExpired = "DELETE FROM sessions WHERE expires_at <= $1";
   const cookieFlags = `Path=/; HttpOnly; SameSite=Lax${secureCookies ? "; Secure" : ""}`;
 
   function setCookie(response: ServerResponse, id: string, maxAge: number) {
@@ -37,26 +36,29 @@ export function createSessionStore(database: DatabaseSync, secureCookies: boolea
   }
 
   return {
-    currentUser(request: IncomingMessage) {
+    async currentUser(request: IncomingMessage) {
       const sessionHash = readSessionHash(request);
-      return sessionHash ? findSession.get(sessionHash, Date.now()) : undefined;
+      if (!sessionHash) return;
+      const [user] = await database.query(findSession, [sessionHash, Date.now()]);
+      return user;
     },
-    start(request: IncomingMessage, response: ServerResponse, userId: number) {
+    async start(request: IncomingMessage, response: ServerResponse, userId: number) {
       const id = randomBytes(32).toString("base64url");
       const previousSession = readSessionHash(request);
       const now = Date.now();
-      runTaskTransaction(database, () => {
-        deleteExpired.run(now);
-        if (previousSession) {
-          deleteSession.run(previousSession, now);
-        }
-        insertSession.run(hashSessionId(id), userId, now + sessionAgeSeconds * 1000);
-      });
+      const statements: SqlStatement[] = [{ sql: deleteExpired, values: [now] }];
+      if (previousSession) {
+        statements.push({ sql: deleteSession, values: [previousSession, now] });
+      }
+      statements.push({ sql: insertSession, values: [hashSessionId(id), userId, now + sessionAgeSeconds * 1000] });
+      await database.transaction(statements);
       setCookie(response, id, sessionAgeSeconds);
     },
-    end(request: IncomingMessage, response: ServerResponse) {
+    async end(request: IncomingMessage, response: ServerResponse) {
       const sessionHash = readSessionHash(request);
-      if (!sessionHash || deleteSession.run(sessionHash, Date.now()).changes === 0) {
+      if (!sessionHash) return false;
+      const [deletedSession] = await database.query(deleteSession, [sessionHash, Date.now()]);
+      if (!deletedSession) {
         return false;
       }
       setCookie(response, "", 0);

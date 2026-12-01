@@ -1,8 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { DatabaseSync } from "node:sqlite";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
-import { runTaskTransaction } from "./database.ts";
+import type { DatabaseRow, TaskDatabase } from "./database.ts";
 import { createSessionStore } from "./sessions.ts";
 import {
   createSmartAddDraftStore,
@@ -62,6 +61,11 @@ function sendTask(response: ServerResponse, task: Record<string, unknown> | unde
   }
 }
 
+function formatCreatedTask(task: DatabaseRow | undefined) {
+  if (!task) throw new Error("The database did not return the created task.");
+  return formatTask(task);
+}
+
 async function readJsonObject(request: IncomingMessage, response: ServerResponse) {
   const contentType = request.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
   if (contentType !== "application/json") {
@@ -106,6 +110,10 @@ function readTaskChanges(body: Record<string, unknown>, response: ServerResponse
   }
   if (description !== undefined && description !== null && typeof description !== "string") {
     sendJson(response, 422, { error: "Description must be text or null" });
+    return;
+  }
+  if (title?.includes("\0") || description?.includes("\0")) {
+    sendJson(response, 422, { error: "Title and description cannot contain a null character" });
     return;
   }
   if (status !== undefined && !isTaskStatus(status)) {
@@ -192,51 +200,43 @@ async function sendParsedTask(
   sendJson(response, 200, cleaned);
 }
 
-export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser, secureCookies = false) {
+export function createTaskServer(database: TaskDatabase, parseTask?: TaskParser, secureCookies = false) {
   const accounts = createAccountStore(database);
   const loginRetryAfter = createLoginRateLimiter();
   const sessions = createSessionStore(database, secureCookies);
   const drafts = createSmartAddDraftStore();
-  const listTasks = database.prepare(`
+  const listTasks = `
     SELECT id, title, description, status, created_at, ai_generated
     FROM tasks
-    WHERE user_id = $userId AND ($status IS NULL OR status = $status)
+    WHERE user_id = $1 AND (status = $2 OR CAST($2 AS TEXT) IS NULL)
     ORDER BY id
-    LIMIT $limit OFFSET $offset
-  `);
-  const findTask = database.prepare(`
+    LIMIT $3 OFFSET $4
+  `;
+  const findTask = `
     SELECT id, title, description, status, created_at, ai_generated
     FROM tasks
-    WHERE id = ? AND user_id = ?
-  `);
-  const insertTask = database.prepare(`
+    WHERE id = CAST($1 AS BIGINT) AND user_id = $2
+  `;
+  const insertTask = `
     INSERT INTO tasks (user_id, title, description, status, ai_generated)
-    VALUES (?, ?, ?, ?, ?)
+    VALUES ($1, $2, $3, $4, $5)
     RETURNING id, title, description, status, created_at, ai_generated
-  `);
-  const updateTask = database.prepare(`
+  `;
+  const updateTask = `
     UPDATE tasks
-    SET title = ?, description = ?, status = ?
-    WHERE id = ? AND user_id = ?
+    SET title = $1, description = $2, status = $3
+    WHERE id = CAST($4 AS BIGINT) AND user_id = $5
     RETURNING id, title, description, status, created_at, ai_generated
-  `);
-  const patchTask = database.prepare(`
+  `;
+  const patchTask = `
     UPDATE tasks
-    SET title = COALESCE($title, title),
-        description = CASE WHEN $setDescription THEN $description ELSE description END,
-        status = COALESCE($status, status)
-    WHERE id = $id AND user_id = $userId
+    SET title = COALESCE($1, title),
+        description = CASE WHEN $2 = 1 THEN $3 ELSE description END,
+        status = COALESCE($4, status)
+    WHERE id = CAST($5 AS BIGINT) AND user_id = $6
     RETURNING id, title, description, status, created_at, ai_generated
-  `);
-  const deleteTask = database.prepare("DELETE FROM tasks WHERE id = ? AND user_id = ?");
-
-  function createTask(userId: number, title: string, description: string | null, status: string, aiGenerated = false) {
-    const task = insertTask.get(userId, title, description, status, Number(aiGenerated));
-    if (!task) {
-      throw new Error("SQLite did not return the created task.");
-    }
-    return formatTask(task);
-  }
+  `;
+  const deleteTask = "DELETE FROM tasks WHERE id = CAST($1 AS BIGINT) AND user_id = $2 RETURNING id";
 
   return createServer(async (request, response) => {
     try {
@@ -276,7 +276,7 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
             sendJson(response, 401, invalidLogin);
             return;
           }
-          sessions.start(request, response, user.id);
+          await sessions.start(request, response, user.id);
           sendJson(response, 200, user);
           return;
         }
@@ -301,7 +301,7 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
           sendMethodNotAllowed(response, "GET, HEAD");
           return;
         }
-        const user = sessions.currentUser(request);
+        const user = await sessions.currentUser(request);
         if (!user) {
           sendJson(response, 401, loginRequired);
           return;
@@ -315,7 +315,7 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
           sendMethodNotAllowed(response, "POST");
           return;
         }
-        if (!sessions.end(request, response)) {
+        if (!await sessions.end(request, response)) {
           sendJson(response, 401, loginRequired);
           return;
         }
@@ -332,7 +332,7 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
 
         if (path === "/" || path === "/login" || path === "/signup") {
           response.setHeader("Cache-Control", "no-store");
-          const signedIn = Boolean(sessions.currentUser(request));
+          const signedIn = Boolean(await sessions.currentUser(request));
           if (path === "/" ? !signedIn : signedIn) {
             response.statusCode = 303;
             response.setHeader("Location", signedIn ? "/" : "/login");
@@ -353,7 +353,7 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
         return;
       }
       response.setHeader("Cache-Control", "no-store");
-      const user = sessions.currentUser(request);
+      const user = await sessions.currentUser(request);
       if (!user || typeof user.id !== "number") {
         sendJson(response, 401, loginRequired);
         return;
@@ -368,14 +368,14 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
           return;
         }
 
-        const limit = readPageNumber(query.get("limit"), -1, 1); // SQLite uses -1 for no limit.
+        const limit = readPageNumber(query.get("limit"), Number.MAX_SAFE_INTEGER, 1);
         const offset = readPageNumber(query.get("offset"), 0, 0);
         if (limit === null || offset === null) {
           sendJson(response, 422, { error: "Limit must be a positive integer and offset must be a nonnegative integer" });
           return;
         }
 
-        const tasks = listTasks.all({ $userId: userId, $status: status, $limit: limit, $offset: offset });
+        const tasks = await database.query(listTasks, [userId, status, limit, offset]);
         sendJson(response, 200, tasks.map(formatTask));
         return;
       }
@@ -395,15 +395,17 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
             sendJson(response, 422, { error: "Send only the Smart Add token to save a suggestion." });
             return;
           }
-          const suggestions = drafts.get(userId, smartAddToken);
-          if (!suggestions) {
+          const tasks = await drafts.save(userId, smartAddToken, async (suggestions) => {
+            const results = await database.transaction(suggestions.map((task) => ({
+              sql: insertTask,
+              values: [userId, task.title, task.description, "todo", 1],
+            })));
+            return results.map(([task]) => formatCreatedTask(task));
+          });
+          if (!tasks) {
             sendJson(response, 409, { error: "Smart Add suggestion is unavailable. Request a new suggestion." });
             return;
           }
-          const tasks = runTaskTransaction(database, () =>
-            suggestions.map((task) => createTask(userId, task.title, task.description, "todo", true)),
-          );
-          drafts.remove(smartAddToken);
           if (tasks.length === 1) {
             response.setHeader("Location", `/tasks/${tasks[0].id}`);
             sendJson(response, 201, tasks[0]);
@@ -418,7 +420,8 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
           return;
         }
 
-        const task = createTask(userId, input.title, input.description, input.status);
+        const [row] = await database.query(insertTask, [userId, input.title, input.description, input.status, 0]);
+        const task = formatCreatedTask(row);
         response.setHeader("Location", `/tasks/${task.id}`);
         sendJson(response, 201, task);
         return;
@@ -456,9 +459,11 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
 
       switch (request.method) {
         case "HEAD":
-        case "GET":
-          sendTask(response, findTask.get(id, userId));
+        case "GET": {
+          const [task] = await database.query(findTask, [id, userId]);
+          sendTask(response, task);
           return;
+        }
         case "PUT": {
           const body = await readJsonObject(request, response);
           if (!body) {
@@ -466,7 +471,7 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
           }
           const input = readTaskReplacement(body, response);
           if (input) {
-            const task = updateTask.get(input.title, input.description, input.status, id, userId);
+            const [task] = await database.query(updateTask, [input.title, input.description, input.status, id, userId]);
             sendTask(response, task);
           }
           return;
@@ -486,25 +491,27 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
             return;
           }
 
-          const task = patchTask.get({
-            $id: id,
-            $userId: userId,
-            $title: title ?? null,
-            $description: description ?? null,
-            $setDescription: description === undefined ? 0 : 1,
-            $status: status ?? null,
-          });
+          const [task] = await database.query(patchTask, [
+            title ?? null,
+            description === undefined ? 0 : 1,
+            description ?? null,
+            status ?? null,
+            id,
+            userId,
+          ]);
           sendTask(response, task);
           return;
         }
-        case "DELETE":
-          if (deleteTask.run(id, userId).changes === 0) {
+        case "DELETE": {
+          const [deleted] = await database.query(deleteTask, [id, userId]);
+          if (!deleted) {
             sendJson(response, 404, taskNotFound);
             return;
           }
           response.statusCode = 204;
           response.end();
           return;
+        }
         default:
           sendMethodNotAllowed(response, "GET, HEAD, PUT, PATCH, DELETE");
       }

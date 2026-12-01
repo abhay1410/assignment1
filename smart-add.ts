@@ -9,8 +9,8 @@ export const smartAddInput = z.strictObject({
 });
 
 export const parsedTaskSchema = z.strictObject({
-  title: z.string().trim().min(1).max(180),
-  description: z.string().trim().max(1200).nullable(),
+  title: z.string().trim().min(1).max(180).refine((text) => !text.includes("\0")),
+  description: z.string().trim().max(1200).refine((text) => !text.includes("\0")).nullable(),
 });
 
 export const parsedTaskBatchSchema = z.strictObject({
@@ -30,7 +30,7 @@ export function omitRepeatedDescription({ title, description }: ParsedTask): Par
 }
 
 export function createSmartAddDraftStore() {
-  const drafts = new Map<string, { userId: number; tasks: ParsedTask[]; expiresAt: number }>();
+  const drafts = new Map<string, { userId: number; tasks: ParsedTask[]; expiresAt: number; saving?: boolean }>();
   const draftLifetimeMs = 5 * 60 * 1000;
   const maxDrafts = 256;
 
@@ -47,16 +47,22 @@ export function createSmartAddDraftStore() {
       drafts.set(token, { userId, tasks, expiresAt: now + draftLifetimeMs });
       return token;
     },
-    get(userId: number, token: string) {
+    async save<T>(userId: number, token: string, write: (tasks: ParsedTask[]) => Promise<T>) {
       const draft = drafts.get(token);
       if (!draft || draft.expiresAt <= performance.now()) {
         drafts.delete(token);
         return;
       }
-      return draft.userId === userId ? draft.tasks : undefined;
-    },
-    remove(token: string) {
-      drafts.delete(token);
+      if (draft.userId !== userId || draft.saving) return;
+
+      draft.saving = true;
+      try {
+        const result = await write(draft.tasks);
+        drafts.delete(token);
+        return result;
+      } finally {
+        draft.saving = false;
+      }
     },
   };
 }
