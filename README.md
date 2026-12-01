@@ -2,6 +2,12 @@
 
 A web app and REST API for saving and managing personal tasks. It uses TypeScript, Node.js, and SQLite on the server and plain HTML, CSS, and JavaScript in the browser.
 
+## Live demo
+
+[Open the Task Tracker](https://abhay1410-task-tracker.onrender.com/). Create an account, sign in, and add a task. The [health check](https://abhay1410-task-tracker.onrender.com/healthz) is also public.
+
+Render’s Free plan can take about a minute to wake after 15 minutes without traffic. The SQLite file is cleared when Render puts the app to sleep, restarts it, or redeploys it, so demo accounts and tasks are temporary. [Render Free plan limits](https://render.com/docs/free#free-web-services)
+
 ## Run it locally
 
 Use Node.js 24 or newer. From the project directory, run:
@@ -40,9 +46,9 @@ The image uses Node.js 24 on Alpine Linux and runs as the unprivileged `node` us
 
 ## Deploy to Render
 
-The [Render Blueprint](render.yaml) builds the Dockerfile on the Free plan, checks `/healthz`, sets `COOKIE_SECURE=1` for HTTPS, and redeploys on pushes to `main`.
+The [Render Blueprint](render.yaml) builds the Dockerfile from `main` on the Free plan, checks `/healthz`, and sets `COOKIE_SECURE=1` for HTTPS.
 
-Render’s Free plan can take about a minute to wake after 15 minutes without traffic. The SQLite file, including demo accounts and tasks, is cleared when Render sleeps, restarts, or redeploys the service. [Render Free plan limits](https://render.com/docs/free#free-web-services)
+This demo uses the public repository URL. In the Render dashboard, select **Manual Deploy → Deploy latest commit** after pushing app changes to `main`. Automatic deploys require connecting the GitHub repository to Render. [Render deployment docs](https://render.com/docs/deploys#automatic-deploys)
 
 ## Create an account
 
