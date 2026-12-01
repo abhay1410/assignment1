@@ -48,7 +48,7 @@ The image uses Node.js 24 on Alpine Linux and runs as the unprivileged `node` us
 
 The [Render Blueprint](render.yaml) builds the Dockerfile from `main` on the Free plan, checks `/healthz`, and sets `COOKIE_SECURE=1` for HTTPS.
 
-This demo uses the public repository URL. In the Render dashboard, select **Manual Deploy → Deploy latest commit** after pushing app changes to `main`. Automatic deploys require connecting the GitHub repository to Render. [Render deployment docs](https://render.com/docs/deploys#automatic-deploys)
+Render is connected to the GitHub repository and uses **On Commit** for `main`. A push to `main` triggers a new Docker deployment. The **Deploys** page shows the commit, what triggered the deploy, and whether it went live. [Render deployment docs](https://render.com/docs/deploys#automatic-deploys)
 
 ## Create an account
 
