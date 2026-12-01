@@ -242,6 +242,15 @@ export function createTaskServer(database: DatabaseSync, parseTask?: TaskParser,
     try {
       const target = request.url ?? "";
       const path = target.split("?", 1)[0];
+      if (path === "/healthz") {
+        response.setHeader("Cache-Control", "no-store");
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+        sendJson(response, 200, { ok: true });
+        return;
+      }
       if (path === "/auth/signup" || path === "/auth/login") {
         response.setHeader("Cache-Control", "no-store");
         if (request.method !== "POST") {

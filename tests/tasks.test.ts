@@ -86,6 +86,20 @@ function sendTask(url: string, method: "POST" | "PUT" | "PATCH", body: object, c
   });
 }
 
+test("GET /healthz reports readiness without a session", async (t) => {
+  const { tasksUrl } = await startTestServer(t);
+  const url = new URL("/healthz", tasksUrl);
+  const response = await fetch(url);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { ok: true });
+
+  const unsupported = await fetch(url, { method: "POST" });
+  assert.equal(unsupported.status, 405);
+  assert.equal(unsupported.headers.get("allow"), "GET, HEAD");
+  await unsupported.body?.cancel();
+});
+
 test("POST /auth/signup normalizes email and stores salted bcrypt hashes", async (t) => {
   const { database, tasksUrl } = await startTestServer(t);
   const url = new URL("/auth/signup", tasksUrl).href;

@@ -17,6 +17,27 @@ The app creates `tasks.sqlite` on first start and stores your tasks there across
 
 ![Task Tracker showing the signed-in account, task list, status filters, and task forms](docs/task-tracker.png)
 
+## Run in Docker
+
+From the project directory with Docker running, build the image and start a container:
+
+```powershell
+docker build -t task-tracker .
+docker run --rm --publish 127.0.0.1:8000:8000 task-tracker
+```
+
+The image uses Node.js 24 on Alpine Linux and runs as the unprivileged `node` user. Copying the package files before `npm ci` lets Docker reuse the dependency layer when only application code changes. `.dockerignore` keeps local dependencies, `.env` files, and SQLite databases out of the build.
+
+| Variable | Purpose |
+| --- | --- |
+| `HOST` | Address Node listens on. Defaults to `127.0.0.1` locally and `0.0.0.0` in Docker. |
+| `PORT` | Port Node listens on. Defaults to `8000` and can be set by the host. |
+| `TASKS_DB_PATH` | SQLite file path. Docker defaults to `/app/data/tasks.sqlite`. |
+| `COOKIE_SECURE` | Set to `1` for HTTPS deployments so browsers only send the session cookie over a secure connection. |
+| `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
+
+`GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
+
 ## Create an account
 
 `POST /auth/signup` accepts an email and password and returns `201` with the new account's ID, email, and creation time. The server trims and lowercases email addresses. Passwords must have at least eight characters and fit within bcrypt's 72-byte UTF-8 limit. SQLite stores a salted bcrypt hash with cost 12.
@@ -84,6 +105,7 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | --- | --- | --- |
 | `GET` | `/` | Open the private task tracker or redirect to sign-in. |
 | `GET` | `/login`, `/signup` | Open the browser sign-in or signup form. |
+| `GET` | `/healthz` | Check whether the server is responding. Returns `200` without a session. |
 | `POST` | `/auth/signup` | Create an account. Returns `201` with public account fields. |
 | `POST` | `/auth/login` | Sign in. Returns `200` with the account and sets a session cookie. |
 | `GET`, `HEAD` | `/auth/me` | Check which account is signed in. Returns `401` without an active session. |
