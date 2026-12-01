@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: abhay1410-task-tracker
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    autoDeployTrigger: commit
+    healthCheckPath: /healthz
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: COOKIE_SECURE
+        value: "1"

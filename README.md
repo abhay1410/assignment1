@@ -38,6 +38,12 @@ The image uses Node.js 24 on Alpine Linux and runs as the unprivileged `node` us
 
 `GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
 
+## Deploy to Render
+
+The [Render Blueprint](render.yaml) builds the Dockerfile on the Free plan, checks `/healthz`, sets `COOKIE_SECURE=1` for HTTPS, and redeploys on pushes to `main`.
+
+Render’s Free plan can take about a minute to wake after 15 minutes without traffic. The SQLite file, including demo accounts and tasks, is cleared when Render sleeps, restarts, or redeploys the service. [Render Free plan limits](https://render.com/docs/free#free-web-services)
+
 ## Create an account
 
 `POST /auth/signup` accepts an email and password and returns `201` with the new account's ID, email, and creation time. The server trims and lowercases email addresses. Passwords must have at least eight characters and fit within bcrypt's 72-byte UTF-8 limit. SQLite stores a salted bcrypt hash with cost 12.
