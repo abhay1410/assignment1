@@ -6,11 +6,27 @@ const ttlMs = 30_000;
 const maxCachedLists = 256;
 
 type CachedList = { userId: number; tasks: DatabaseRow[]; expiresAt: number };
-type PendingList = { userId: number; result: Promise<DatabaseRow[]>; invalidated: boolean };
+type PendingList = { result: Promise<DatabaseRow[]>; invalidated: boolean };
 
 export function createTaskListCache(now = () => performance.now()) {
   const cached = new Map<string, CachedList>();
   const pending = new Map<string, PendingList>();
+  const keysByUser = new Map<number, Set<string>>();
+
+  function trackKey(userId: number, key: string) {
+    let keys = keysByUser.get(userId);
+    if (!keys) {
+      keys = new Set();
+      keysByUser.set(userId, keys);
+    }
+    keys.add(key);
+  }
+
+  function forgetKey(userId: number, key: string) {
+    const keys = keysByUser.get(userId);
+    keys?.delete(key);
+    if (keys?.size === 0) keysByUser.delete(userId);
+  }
 
   return {
     async read(query: TaskListQuery, load: () => Promise<DatabaseRow[]>) {
@@ -22,19 +38,26 @@ export function createTaskListCache(now = () => performance.now()) {
         if (entry && entry.expiresAt > now()) {
           return { tasks: entry.tasks, cacheStatus: "HIT" as const };
         }
-        cached.delete(key);
+        if (entry) {
+          cached.delete(key);
+          forgetKey(userId, key);
+        }
 
         let current = pending.get(key);
         if (!current) {
-          current = { userId, result: Promise.resolve().then(load), invalidated: false };
+          current = { result: Promise.resolve().then(load), invalidated: false };
           pending.set(key, current);
+          trackKey(userId, key);
         }
 
-        let tasks;
+        let tasks: DatabaseRow[];
         try {
           tasks = await current.result;
         } catch (error) {
-          if (pending.get(key) === current) pending.delete(key);
+          if (pending.get(key) === current) {
+            pending.delete(key);
+            forgetKey(userId, key);
+          }
           throw error;
         }
 
@@ -44,8 +67,12 @@ export function createTaskListCache(now = () => performance.now()) {
           pending.delete(key);
           cached.set(key, { userId, tasks, expiresAt: now() + ttlMs });
           if (cached.size > maxCachedLists) {
-            const oldestKey = cached.keys().next().value;
-            if (oldestKey !== undefined) cached.delete(oldestKey);
+            const oldest = cached.entries().next().value;
+            if (oldest) {
+              const [oldestKey, oldestEntry] = oldest;
+              cached.delete(oldestKey);
+              forgetKey(oldestEntry.userId, oldestKey);
+            }
           }
         }
         return { tasks, cacheStatus: "MISS" as const };
@@ -53,15 +80,17 @@ export function createTaskListCache(now = () => performance.now()) {
     },
 
     invalidate(userId: number) {
-      for (const [key, entry] of cached) {
-        if (entry.userId === userId) cached.delete(key);
-      }
-      for (const [key, entry] of pending) {
-        if (entry.userId === userId) {
+      const keys = keysByUser.get(userId);
+      if (!keys) return;
+      for (const key of keys) {
+        cached.delete(key);
+        const entry = pending.get(key);
+        if (entry) {
           entry.invalidated = true;
           pending.delete(key);
         }
       }
+      keysByUser.delete(userId);
     },
   };
 }
