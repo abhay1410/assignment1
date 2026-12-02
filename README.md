@@ -170,7 +170,7 @@ curl.exe -i --cookie $cookies -X POST "$api/auth/logout"
 
 `GET /tasks` checks the signed-in user's cache before querying the task list in the database. The cache key includes the user ID, status filter, limit, and offset. A list expires 30 seconds after it is loaded. The `X-Cache` header reports `HIT` for a cached result and `MISS` when the result requires a database load. Every request still checks the session.
 
-After a successful task write, the app clears all cached lists for that user. Concurrent reads of the same missing list share one database load. At 256 cached lists, the next insertion evicts the oldest list.
+After a successful task write, the app clears that user's cached lists and marks their in-progress loads invalid. A per-user index makes the work O(k), where k is the number of cached or pending keys for that user. Concurrent reads of the same missing list share one database load. At 256 cached lists, the next insertion evicts the oldest list.
 
 Each app instance has its own cache. With two Render instances, a write handled by one instance can leave the other instance serving an old list. A shared cache such as Redis gives both instances the same per-user keys to read and invalidate. [Cache-aside pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/cache-aside)
 
@@ -194,6 +194,29 @@ Local benchmark with Node.js 24 on Windows and PostgreSQL 17 in Docker. Each mod
 | In-memory SQLite | On | 0.43 ms | 0.70 ms |
 | PostgreSQL | Off | 1.83 ms | 2.38 ms |
 | PostgreSQL | On | 1.14 ms | 1.68 ms |
+
+### Concurrent cold-cache benchmark
+
+```powershell
+$env:TASKS_CACHE = '0'
+npm.cmd run benchmark -- --burst
+$env:TASKS_CACHE = '1'
+npm.cmd run benchmark -- --burst
+Remove-Item Env:TASKS_CACHE
+```
+
+This mode sends 50 authenticated reads of the same list together with no warm-up reads. It holds the first task-list query until all 50 session checks have finished so the requests overlap on a cold cache. The script counts database queries for task lists and sessions separately.
+
+| Cache | Task-list queries | Session queries |
+| --- | ---: | ---: |
+| Off | 50 | 50 |
+| On | 1 | 50 |
+
+SQLite and PostgreSQL both produced these counts. All 50 responses showed `MISS` because the requests arrived before a cached result was ready. With the cache on, the other 49 requests waited for the first task-list query to finish.
+
+### When caching pays off
+
+Caching pays when many requests reuse the same result and fetching it costs meaningful time or database capacity. Frequent writes clear the cached lists, and mostly unique requests yield few hits. In this tracker, caching saved 0.70 ms at p95 in the local PostgreSQL timing run and removed 49 task-list queries in the cold burst. Check hit rate, database query volume, and p95 under real traffic to judge whether a cache is worth maintaining.
 
 ## Run the tests
 
