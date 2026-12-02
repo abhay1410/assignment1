@@ -165,6 +165,21 @@ curl.exe -i --cookie $cookies "$api/tasks?status=done&limit=2&offset=0"
 curl.exe -i --cookie $cookies -X POST "$api/auth/logout"
 ```
 
+## Benchmark `GET /tasks`
+
+```powershell
+npm run benchmark
+```
+
+The script starts a local tracker, creates a disposable account with 50 tasks, and measures 100 sequential authenticated requests after 10 warm-up requests. It times the full response body. By default it uses in-memory SQLite. Set `BENCHMARK_DATABASE_URL` to a disposable PostgreSQL database to run the same test against PostgreSQL.
+
+Uncached baseline from one local run with Node.js 24 and PostgreSQL 17 in Docker. These timings cover the local API and database and exclude the public network.
+
+| Database | p50 | p95 |
+| --- | ---: | ---: |
+| In-memory SQLite | 0.57 ms | 0.81 ms |
+| PostgreSQL | 2.21 ms | 3.66 ms |
+
 ## Run the tests
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart.
