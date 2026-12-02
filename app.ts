@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import type { DatabaseRow, TaskDatabase } from "./database.ts";
 import { createSessionStore } from "./sessions.ts";
+import { createTaskListCache, type TaskListQuery } from "./task-list-cache.ts";
 import {
   createSmartAddDraftStore,
   omitRepeatedDescription,
@@ -200,11 +201,17 @@ async function sendParsedTask(
   sendJson(response, 200, cleaned);
 }
 
-export function createTaskServer(database: TaskDatabase, parseTask?: TaskParser, secureCookies = false) {
+export function createTaskServer(
+  database: TaskDatabase,
+  parseTask?: TaskParser,
+  secureCookies = false,
+  { cacheEnabled = true }: { cacheEnabled?: boolean } = {},
+) {
   const accounts = createAccountStore(database);
   const loginRetryAfter = createLoginRateLimiter();
   const sessions = createSessionStore(database, secureCookies);
   const drafts = createSmartAddDraftStore();
+  const listCache = cacheEnabled ? createTaskListCache() : undefined;
   const listTasks = `
     SELECT id, title, description, status, created_at, ai_generated
     FROM tasks
@@ -375,8 +382,13 @@ export function createTaskServer(database: TaskDatabase, parseTask?: TaskParser,
           return;
         }
 
-        const tasks = await database.query(listTasks, [userId, status, limit, offset]);
-        sendJson(response, 200, tasks.map(formatTask));
+        const parameters: TaskListQuery = [userId, status, limit, offset];
+        const load = async () => (await database.query(listTasks, parameters)).map(formatTask);
+        const { tasks, cacheStatus } = listCache
+          ? await listCache.read(parameters, load)
+          : { tasks: await load(), cacheStatus: "MISS" };
+        response.setHeader("X-Cache", cacheStatus);
+        sendJson(response, 200, tasks);
         return;
       }
       if (request.method === "POST" && path === "/tasks") {
@@ -400,6 +412,7 @@ export function createTaskServer(database: TaskDatabase, parseTask?: TaskParser,
               sql: insertTask,
               values: [userId, task.title, task.description, "todo", 1],
             })));
+            listCache?.invalidate(userId);
             return results.map(([task]) => formatCreatedTask(task));
           });
           if (!tasks) {
@@ -421,6 +434,7 @@ export function createTaskServer(database: TaskDatabase, parseTask?: TaskParser,
         }
 
         const [row] = await database.query(insertTask, [userId, input.title, input.description, input.status, 0]);
+        listCache?.invalidate(userId);
         const task = formatCreatedTask(row);
         response.setHeader("Location", `/tasks/${task.id}`);
         sendJson(response, 201, task);
@@ -472,6 +486,7 @@ export function createTaskServer(database: TaskDatabase, parseTask?: TaskParser,
           const input = readTaskReplacement(body, response);
           if (input) {
             const [task] = await database.query(updateTask, [input.title, input.description, input.status, id, userId]);
+            if (task) listCache?.invalidate(userId);
             sendTask(response, task);
           }
           return;
@@ -499,6 +514,7 @@ export function createTaskServer(database: TaskDatabase, parseTask?: TaskParser,
             id,
             userId,
           ]);
+          if (task) listCache?.invalidate(userId);
           sendTask(response, task);
           return;
         }
@@ -508,6 +524,7 @@ export function createTaskServer(database: TaskDatabase, parseTask?: TaskParser,
             sendJson(response, 404, taskNotFound);
             return;
           }
+          listCache?.invalidate(userId);
           response.statusCode = 204;
           response.end();
           return;

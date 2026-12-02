@@ -18,7 +18,9 @@ const database = databaseUrl
       process.exit(1);
     })
   : useSqliteDatabase(openTaskDatabase(databasePath));
-const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_API_KEY), process.env.COOKIE_SECURE === "1");
+const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_API_KEY), process.env.COOKIE_SECURE === "1", {
+  cacheEnabled: process.env.TASKS_CACHE !== "0",
+});
 server.once("close", async () => {
   try {
     await database.close();

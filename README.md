@@ -40,6 +40,7 @@ The image uses Node.js 24 on Alpine Linux and runs as the unprivileged `node` us
 | `PORT` | Port Node listens on. Defaults to `8000` and can be set by the host. |
 | `DATABASE_URL` | PostgreSQL connection URL. Set it privately in Render to use hosted storage. |
 | `TASKS_DB_PATH` | SQLite file path. Docker defaults to `/app/data/tasks.sqlite`. |
+| `TASKS_CACHE` | Set to `0` to disable the task list cache. The cache is on by default. |
 | `COOKIE_SECURE` | Set to `1` for HTTPS deployments so browsers only send the session cookie over a secure connection. |
 | `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
 
@@ -164,6 +165,14 @@ curl.exe -i --cookie $cookies "$api/tasks/1"
 curl.exe -i --cookie $cookies "$api/tasks?status=done&limit=2&offset=0"
 curl.exe -i --cookie $cookies -X POST "$api/auth/logout"
 ```
+
+## Task list cache
+
+`GET /tasks` checks the signed-in user's cache before querying the task list in the database. The cache key includes the user ID, status filter, limit, and offset. A list expires 30 seconds after it is loaded. The `X-Cache` header reports `HIT` for a cached result and `MISS` when the result requires a database load. Every request still checks the session.
+
+After a successful task write, the app clears all cached lists for that user. Concurrent reads of the same missing list share one database load. At 256 cached lists, the next insertion evicts the oldest list.
+
+Each app instance has its own cache. With two Render instances, a write handled by one instance can leave the other instance serving an old list. A shared cache such as Redis gives both instances the same per-user keys to read and invalidate. [Cache-aside pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/cache-aside)
 
 ## Benchmark `GET /tasks`
 

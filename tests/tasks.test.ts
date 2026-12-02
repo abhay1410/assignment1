@@ -476,6 +476,8 @@ test("Smart Add returns timed suggestions and saves multiple tasks together", as
   assert.equal(replacement.status, 422);
   await replacement.json();
   assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total, 0);
+  const empty = await request(tasksUrl);
+  assert.deepEqual(await empty.json(), []);
 
   database.exec(`
     CREATE TEMP TRIGGER fail_second_task
@@ -500,7 +502,9 @@ test("Smart Add returns timed suggestions and saves multiple tasks together", as
   assert.ok(repeated);
   const { tasks } = await created.json();
   assert.equal(tasks.length, 2);
-  assert.deepEqual(await (await request(tasksUrl)).json(), tasks);
+  const refreshed = await request(tasksUrl);
+  assert.equal(refreshed.headers.get("x-cache"), "MISS");
+  assert.deepEqual(await refreshed.json(), tasks);
   assert.deepEqual(tasks.map(({ title, source }: { title: string; source: string }) => ({ title, source })), [
     { title: "Buy milk", source: "smart_add" },
     { title: "Call the plumber", source: "smart_add" },
@@ -605,6 +609,49 @@ test("GET /tasks lists tasks, filters by status, and returns pages", async (t) =
     assert.equal(invalid.status, 422);
     assert.ok((await invalid.json()).error);
   }
+});
+
+test("Successful task writes invalidate the owner's cached lists immediately", async (t) => {
+  const { database, tasksUrl, userId, request, send } = await startTaskTestServer(t);
+  const existing = addTask(database, userId, "Already finished", "done");
+  const other = addSession(database, "other-cache-owner@example.com");
+  const otherId = addTask(database, other.userId, "Private finished task", "done");
+  const donePage = `${tasksUrl}?status=done&limit=10&offset=0`;
+
+  async function checkList(response: Response, cacheStatus: "HIT" | "MISS", ids: number[]) {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-cache"), cacheStatus);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.deepEqual((await response.json()).map((task: { id: number }) => task.id), ids);
+  }
+
+  await checkList(await request(donePage), "MISS", [existing]);
+  await checkList(await request(`${tasksUrl}?offset=00&limit=010&status=done`), "HIT", [existing]);
+  await checkList(await request(tasksUrl), "MISS", [existing]);
+  const otherList = () => fetch(donePage, { headers: { Cookie: other.cookie } });
+  await checkList(await otherList(), "MISS", [otherId]);
+
+  const created = await send(tasksUrl, "POST", { title: "Newly finished", status: "done" });
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  await checkList(await request(donePage), "MISS", [existing, id]);
+  await checkList(await request(tasksUrl), "MISS", [existing, id]);
+
+  const taskUrl = `${tasksUrl}/${id}`;
+  const replaced = await send(taskUrl, "PUT", { title: "Still to do", status: "todo" });
+  assert.equal(replaced.status, 200);
+  await replaced.json();
+  await checkList(await request(donePage), "MISS", [existing]);
+
+  const patched = await send(taskUrl, "PATCH", { status: "done" });
+  assert.equal(patched.status, 200);
+  await patched.json();
+  await checkList(await request(donePage), "MISS", [existing, id]);
+
+  const deleted = await request(taskUrl, { method: "DELETE" });
+  assert.equal(deleted.status, 204);
+  await checkList(await request(donePage), "MISS", [existing]);
+  await checkList(await otherList(), "HIT", [otherId]);
 });
 
 test("GET /tasks/{id} finds one task and returns 404 for a missing ID", async (t) => {

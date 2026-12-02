@@ -15,7 +15,8 @@ const database = databaseUrl
     })
   : useSqliteDatabase(openTaskDatabase(":memory:"));
 
-const server = createTaskServer(database);
+const cacheEnabled = process.env.TASKS_CACHE !== "0";
+const server = createTaskServer(database, undefined, false, { cacheEnabled });
 const email = `tracker-benchmark-${randomUUID()}@example.com`;
 const credentials = { email, password: randomBytes(24).toString("hex") };
 let accountCreated = false;
@@ -88,7 +89,7 @@ try {
   }
 
   times.sort((a, b) => a - b);
-  console.log(`${sampleCount} measured requests, ${taskCount} tasks, ${databaseUrl ? "PostgreSQL" : "in-memory SQLite"}`);
+  console.log(`${sampleCount} measured requests, ${taskCount} tasks, ${databaseUrl ? "PostgreSQL" : "in-memory SQLite"}, cache ${cacheEnabled ? "ON" : "OFF"}`);
   console.log(`p50 ${percentile(times, 0.50).toFixed(2)} ms | p95 ${percentile(times, 0.95).toFixed(2)} ms`);
   console.log(`X-Cache: ${hits} HIT, ${misses} MISS, ${sampleCount - hits - misses} without the header`);
 } finally {

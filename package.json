@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node server.ts",
     "benchmark": "node benchmarks/tasks.ts",
-    "test": "node --test tests/tasks.test.ts tests/postgres.test.ts"
+    "test": "node --test tests/tasks.test.ts tests/postgres.test.ts tests/task-list-cache.test.ts"
   },
   "dependencies": {
     "bcryptjs": "3.0.3",
