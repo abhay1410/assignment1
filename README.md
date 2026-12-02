@@ -177,17 +177,23 @@ Each app instance has its own cache. With two Render instances, a write handled 
 ## Benchmark `GET /tasks`
 
 ```powershell
-npm run benchmark
+$env:TASKS_CACHE = '0'
+npm.cmd run benchmark
+$env:TASKS_CACHE = '1'
+npm.cmd run benchmark
+Remove-Item Env:TASKS_CACHE
 ```
 
 The script starts a local tracker, creates a disposable account with 50 tasks, and measures 100 sequential authenticated requests after 10 warm-up requests. It times the full response body. By default it uses in-memory SQLite. Set `BENCHMARK_DATABASE_URL` to a disposable PostgreSQL database to run the same test against PostgreSQL.
 
-Uncached baseline from one local run with Node.js 24 and PostgreSQL 17 in Docker. These timings cover the local API and database and exclude the public network.
+Local benchmark with Node.js 24 on Windows and PostgreSQL 17 in Docker. Each mode ran five times per database, alternating the order within each pair. The table reports the median of the five results for each percentile. All 100 measured requests per run were hits with the cache on and misses with it off. These timings cover the local API and database and exclude the public network.
 
-| Database | p50 | p95 |
-| --- | ---: | ---: |
-| In-memory SQLite | 0.57 ms | 0.81 ms |
-| PostgreSQL | 2.21 ms | 3.66 ms |
+| Database | Cache | p50 | p95 |
+| --- | --- | ---: | ---: |
+| In-memory SQLite | Off | 0.54 ms | 0.80 ms |
+| In-memory SQLite | On | 0.43 ms | 0.70 ms |
+| PostgreSQL | Off | 1.83 ms | 2.38 ms |
+| PostgreSQL | On | 1.14 ms | 1.68 ms |
 
 ## Run the tests
 
