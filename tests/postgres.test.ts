@@ -115,6 +115,19 @@ test("PostgreSQL preserves an account, session, and tasks across app restarts", 
       assert.equal(cleared.status, 200);
       assert.equal(Object.hasOwn(await cleared.json(), "remind_at"), false);
       assert.deepEqual(await database.query("SELECT status FROM jobs WHERE task_id = $1", [saved.task.id]), [{ status: "done" }]);
+
+      const scheduled = await request(`/tasks/${saved.task.id}`, json("PATCH", {
+        remind_at: "2030-01-02T08:59:00Z",
+      }, saved.cookie));
+      assert.equal(scheduled.status, 200);
+      await scheduled.body?.cancel();
+      const retry = await queue.claim();
+      assert.ok(retry);
+      assert.equal(retry.taskId, saved.task.id);
+      assert.deepEqual(await queue.fail(retry, new Error("Test delivery failure")), {
+        status: "failed", attempts: 1, retryAt: "2030-01-02T09:00:10.000Z",
+      });
+      assert.equal(await queue.claim(), undefined);
     });
   } finally {
     if (accountCreated) {

@@ -742,6 +742,7 @@ test("Workers claim only due jobs, recover an abandoned claim, and deliver one p
   assert.equal(claim.taskId, dueTask.id);
   assert.deepEqual(duplicates, []);
   assert.equal(await firstWorker.deliver(claim), true);
+  assert.equal(await firstWorker.fail(claim, new Error("Delivery was committed before the worker lost its connection")), undefined);
 
   now += 59_999;
   assert.equal(await secondWorker.claim(), undefined);

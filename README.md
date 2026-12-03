@@ -179,7 +179,15 @@ Run the API and worker in separate terminals. Give both processes the same `TASK
 npm.cmd run worker
 ```
 
-The worker checks the queue about once a second when idle. SQLite claims jobs in a `BEGIN IMMEDIATE` transaction. PostgreSQL uses `FOR UPDATE SKIP LOCKED` so another worker can skip a locked row. If a worker stops before finishing, a 60-second claim expires and the job can be picked up again. The worker saves a notification, logs its delivery, and marks the job done. `GET /notifications` shows the signed-in user's notifications. Press Ctrl+C to stop the worker after it finishes its current job.
+The worker checks the queue about once a second when idle. SQLite claims jobs in a `BEGIN IMMEDIATE` transaction. PostgreSQL uses `FOR UPDATE SKIP LOCKED` so another worker can skip a locked row. The worker saves a notification, logs its delivery, and marks the job done. `GET /notifications` shows the signed-in user's notifications. On Ctrl+C (`SIGINT`) or `SIGTERM`, the worker stops claiming jobs, finishes its current job, and closes the database connection.
+
+### Retries and dead jobs
+
+A failed delivery records `last_error`, increments `attempts`, and sets the next run time to the current time plus `2^attempts × 5 seconds`. This exponential backoff gives the database time to recover. The four retry delays are 10, 20, 40, and 80 seconds. The fifth failure marks the job `dead`. Those rows stay in `jobs` for inspection and form the dead-letter queue. An unexpected process exit leaves the claim to expire after 60 seconds, so another worker can pick it up.
+
+### Delivery guarantees
+
+A worker can crash after saving a notification and before marking the job `done`, so processing can happen more than once. In [`reminder-queue.ts`](reminder-queue.ts), `deliver` saves the notification and its unique `deliveries.job_id` record in the same transaction. When a worker reclaims the job, it finds that record and skips writing a second notification. We use at-least-once processing with an idempotent database write to get one stored notification per successfully delivered job.
 
 ## Task list cache
 
