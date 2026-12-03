@@ -166,6 +166,12 @@ curl.exe -i --cookie $cookies "$api/tasks?status=done&limit=2&offset=0"
 curl.exe -i --cookie $cookies -X POST "$api/auth/logout"
 ```
 
+## Scheduling reminders
+
+Send `remind_at` in `POST /tasks` or `PATCH /tasks/{id}` to schedule a reminder. Use an ISO date and time with a timezone, such as `2030-01-02T09:00:00+05:30`. The API returns the time in UTC. Send `{"remind_at":null}` to clear the reminder. An omitted field leaves the schedule alone on an update.
+
+The API is the producer. It saves the task and puts the reminder in the `jobs` table as part of the same database write. The database creates or replaces the pending job when the reminder changes and removes the job when the reminder is cleared. A worker will use `run_at` to decide when to pick up a job.
+
 ## Task list cache
 
 `GET /tasks` checks the signed-in user's cache before querying the task list in the database. The cache key includes the user ID, status filter, limit, and offset. A list expires 30 seconds after it is loaded. The `X-Cache` header reports `HIT` for a cached result and `MISS` when the result requires a database load. Every request still checks the session.

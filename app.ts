@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import type { DatabaseRow, TaskDatabase } from "./database.ts";
 import { createSessionStore } from "./sessions.ts";
@@ -14,6 +15,7 @@ import {
 } from "./smart-add.ts";
 
 const maxBodyBytes = 64 * 1024;
+const reminderDateTime = z.iso.datetime({ offset: true });
 const taskNotFound = { error: "Task not found" };
 const invalidStatus = { error: "Status must be todo, in_progress, or done" };
 const invalidLogin = { error: "Invalid email or password." };
@@ -50,7 +52,8 @@ function sendMethodNotAllowed(response: ServerResponse, allow: string) {
   sendJson(response, 405, { error: "Method not allowed" });
 }
 
-function formatTask({ ai_generated, ...task }: Record<string, unknown>) {
+function formatTask({ ai_generated, remind_at, ...task }: Record<string, unknown>) {
+  if (typeof remind_at === "string") task.remind_at = remind_at;
   return ai_generated === 1 ? { ...task, source: "smart_add" } : task;
 }
 
@@ -104,7 +107,7 @@ async function readJsonObject(request: IncomingMessage, response: ServerResponse
 }
 
 function readTaskChanges(body: Record<string, unknown>, response: ServerResponse) {
-  const { title, description, status } = body;
+  const { title, description, status, remind_at } = body;
   if (title !== undefined && (typeof title !== "string" || title.trim() === "")) {
     sendJson(response, 422, { error: "Title must be non-empty text" });
     return;
@@ -122,7 +125,21 @@ function readTaskChanges(body: Record<string, unknown>, response: ServerResponse
     return;
   }
 
-  return { title: title?.trim(), description, status };
+  let remindAt: string | null | undefined;
+  if (remind_at === null) {
+    remindAt = null;
+  } else if (remind_at !== undefined) {
+    const parsed = reminderDateTime.safeParse(remind_at);
+    const millis = parsed.success ? Date.parse(parsed.data) : NaN;
+    const iso = Number.isFinite(millis) ? new Date(millis).toISOString() : "";
+    if (!/^\d{4}-/.test(iso)) {
+      sendJson(response, 422, { error: "remind_at must be an ISO date and time with a timezone, or null" });
+      return;
+    }
+    remindAt = iso;
+  }
+
+  return { title: title?.trim(), description, status, remindAt };
 }
 
 function readTaskReplacement(body: Record<string, unknown>, response: ServerResponse) {
@@ -139,6 +156,7 @@ function readTaskReplacement(body: Record<string, unknown>, response: ServerResp
     title: changes.title,
     description: changes.description ?? null,
     status: changes.status ?? "todo",
+    remindAt: changes.remindAt,
   };
 }
 
@@ -213,35 +231,37 @@ export function createTaskServer(
   const drafts = createSmartAddDraftStore();
   const listCache = cacheEnabled ? createTaskListCache() : undefined;
   const listTasks = `
-    SELECT id, title, description, status, created_at, ai_generated
+    SELECT id, title, description, status, created_at, ai_generated, remind_at
     FROM tasks
     WHERE user_id = $1 AND (status = $2 OR CAST($2 AS TEXT) IS NULL)
     ORDER BY id
     LIMIT $3 OFFSET $4
   `;
   const findTask = `
-    SELECT id, title, description, status, created_at, ai_generated
+    SELECT id, title, description, status, created_at, ai_generated, remind_at
     FROM tasks
     WHERE id = CAST($1 AS BIGINT) AND user_id = $2
   `;
   const insertTask = `
-    INSERT INTO tasks (user_id, title, description, status, ai_generated)
-    VALUES ($1, $2, $3, $4, $5)
-    RETURNING id, title, description, status, created_at, ai_generated
+    INSERT INTO tasks (user_id, title, description, status, ai_generated, remind_at)
+    VALUES ($1, $2, $3, $4, $5, $6)
+    RETURNING id, title, description, status, created_at, ai_generated, remind_at
   `;
   const updateTask = `
     UPDATE tasks
-    SET title = $1, description = $2, status = $3
+    SET title = $1, description = $2, status = $3,
+        remind_at = CASE WHEN $6 = 1 THEN $7 ELSE remind_at END
     WHERE id = CAST($4 AS BIGINT) AND user_id = $5
-    RETURNING id, title, description, status, created_at, ai_generated
+    RETURNING id, title, description, status, created_at, ai_generated, remind_at
   `;
   const patchTask = `
     UPDATE tasks
     SET title = COALESCE($1, title),
         description = CASE WHEN $2 = 1 THEN $3 ELSE description END,
-        status = COALESCE($4, status)
+        status = COALESCE($4, status),
+        remind_at = CASE WHEN $7 = 1 THEN $8 ELSE remind_at END
     WHERE id = CAST($5 AS BIGINT) AND user_id = $6
-    RETURNING id, title, description, status, created_at, ai_generated
+    RETURNING id, title, description, status, created_at, ai_generated, remind_at
   `;
   const deleteTask = "DELETE FROM tasks WHERE id = CAST($1 AS BIGINT) AND user_id = $2 RETURNING id";
 
@@ -410,7 +430,7 @@ export function createTaskServer(
           const tasks = await drafts.save(userId, smartAddToken, async (suggestions) => {
             const results = await database.transaction(suggestions.map((task) => ({
               sql: insertTask,
-              values: [userId, task.title, task.description, "todo", 1],
+              values: [userId, task.title, task.description, "todo", 1, null],
             })));
             listCache?.invalidate(userId);
             return results.map(([task]) => formatCreatedTask(task));
@@ -433,7 +453,7 @@ export function createTaskServer(
           return;
         }
 
-        const [row] = await database.query(insertTask, [userId, input.title, input.description, input.status, 0]);
+        const [row] = await database.query(insertTask, [userId, input.title, input.description, input.status, 0, input.remindAt ?? null]);
         listCache?.invalidate(userId);
         const task = formatCreatedTask(row);
         response.setHeader("Location", `/tasks/${task.id}`);
@@ -485,7 +505,10 @@ export function createTaskServer(
           }
           const input = readTaskReplacement(body, response);
           if (input) {
-            const [task] = await database.query(updateTask, [input.title, input.description, input.status, id, userId]);
+            const [task] = await database.query(updateTask, [
+              input.title, input.description, input.status, id, userId,
+              input.remindAt === undefined ? 0 : 1, input.remindAt ?? null,
+            ]);
             if (task) listCache?.invalidate(userId);
             sendTask(response, task);
           }
@@ -500,9 +523,9 @@ export function createTaskServer(
           if (!changes) {
             return;
           }
-          const { title, description, status } = changes;
-          if (title === undefined && description === undefined && status === undefined) {
-            sendJson(response, 422, { error: "Provide at least one of title, description, or status" });
+          const { title, description, status, remindAt } = changes;
+          if (title === undefined && description === undefined && status === undefined && remindAt === undefined) {
+            sendJson(response, 422, { error: "Provide at least one of title, description, status, or remind_at" });
             return;
           }
 
@@ -513,6 +536,8 @@ export function createTaskServer(
             status ?? null,
             id,
             userId,
+            remindAt === undefined ? 0 : 1,
+            remindAt ?? null,
           ]);
           if (task) listCache?.invalidate(userId);
           sendTask(response, task);

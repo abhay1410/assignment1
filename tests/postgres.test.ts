@@ -3,11 +3,12 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { test } from "node:test";
 import { createTaskServer } from "../app.ts";
+import type { TaskDatabase } from "../database.ts";
 import { openPostgresDatabase } from "../postgres.ts";
 
 type Request = (path: string, options?: RequestInit) => Promise<Response>;
 
-async function withServer<T>(connectionString: string, run: (request: Request) => Promise<T>) {
+async function withServer<T>(connectionString: string, run: (request: Request, database: TaskDatabase) => Promise<T>) {
   const database = await openPostgresDatabase(connectionString);
   const server = createTaskServer(database, async () => ({ tasks: [
     { title: "Call the plumber", description: "About the kitchen sink leak." },
@@ -19,7 +20,7 @@ async function withServer<T>(connectionString: string, run: (request: Request) =
     await listening;
     const address = server.address();
     assert.ok(address && typeof address === "object");
-    return await run((path, options) => fetch(`http://127.0.0.1:${address.port}${path}`, options));
+    return await run((path, options) => fetch(`http://127.0.0.1:${address.port}${path}`, options), database);
   } finally {
     try {
       if (server.listening) {
@@ -58,7 +59,9 @@ test("PostgreSQL preserves an account, session, and tasks across app restarts", 
       assert.ok(cookie);
       await login.body?.cancel();
 
-      const created = await request("/tasks", json("POST", { title: "Keep this task", description: "Saved to PostgreSQL" }, cookie));
+      const created = await request("/tasks", json("POST", {
+        title: "Keep this task", description: "Saved to PostgreSQL", remind_at: "2030-01-02T09:00:00Z",
+      }, cookie));
       assert.equal(created.status, 201);
       const task = await created.json();
       const updated = await request(`/tasks/${task.id}`, json("PATCH", { status: "done" }, cookie));
@@ -77,7 +80,7 @@ test("PostgreSQL preserves an account, session, and tasks across app restarts", 
       return { cookie, task };
     });
 
-    await withServer(connectionString, async (request) => {
+    await withServer(connectionString, async (request, database) => {
       const headers = { Cookie: saved.cookie };
       const owner = await request("/auth/me", { headers });
       assert.equal(owner.status, 200);
@@ -93,6 +96,13 @@ test("PostgreSQL preserves an account, session, and tasks across app restarts", 
       const finished = await request("/tasks?status=done&limit=1&offset=0", { headers });
       assert.equal(finished.status, 200);
       assert.deepEqual(await finished.json(), [{ ...saved.task, status: "done" }]);
+
+      const [job] = await database.query("SELECT run_at, status FROM jobs WHERE task_id = $1", [saved.task.id]);
+      assert.deepEqual(job, { run_at: "2030-01-02T09:00:00.000Z", status: "pending" });
+      const cleared = await request(`/tasks/${saved.task.id}`, json("PATCH", { remind_at: null }, saved.cookie));
+      assert.equal(cleared.status, 200);
+      assert.equal(Object.hasOwn(await cleared.json(), "remind_at"), false);
+      assert.deepEqual(await database.query("SELECT id FROM jobs WHERE task_id = $1", [saved.task.id]), []);
     });
   } finally {
     if (accountCreated) {

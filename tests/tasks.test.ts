@@ -654,6 +654,67 @@ test("Successful task writes invalidate the owner's cached lists immediately", a
   await checkList(await otherList(), "HIT", [otherId]);
 });
 
+test("Saving a task reminder enqueues, reschedules, or cancels its job", async (t) => {
+  const { database, tasksUrl, userId, request, send } = await startTaskTestServer(t);
+  const jobs = () => database.prepare("SELECT id, type, payload, run_at, status, attempts, last_error FROM jobs ORDER BY id").all();
+
+  for (const remind_at of ["2030-01-02", "2030-02-30T09:00:00Z", "2030-01-02T09:00:00", 123]) {
+    const invalid = await send(tasksUrl, "POST", { title: "Invalid time", remind_at });
+    assert.equal(invalid.status, 422);
+    await invalid.body?.cancel();
+  }
+  assert.deepEqual(jobs(), []);
+
+  const created = await send(tasksUrl, "POST", { title: "Call the plumber", remind_at: "2030-01-02T09:00:00+05:30" });
+  assert.equal(created.status, 201);
+  const task = await created.json();
+  assert.equal(task.remind_at, "2030-01-02T03:30:00.000Z");
+  const [first] = jobs();
+  assert.equal(first.type, "task_reminder");
+  assert.equal(first.run_at, task.remind_at);
+  assert.equal(first.status, "pending");
+  assert.equal(first.attempts, 0);
+  assert.equal(first.last_error, null);
+  assert.ok(typeof first.payload === "string");
+  assert.deepEqual(JSON.parse(first.payload), { task_id: task.id, user_id: userId });
+
+  const taskUrl = `${tasksUrl}/${task.id}`;
+  const same = await send(taskUrl, "PATCH", { title: "Call again", remind_at: "2030-01-02T03:30:00Z" });
+  assert.equal(same.status, 200);
+  await same.body?.cancel();
+  assert.deepEqual(jobs(), [first]);
+
+  const updated = await send(taskUrl, "PATCH", { remind_at: "2030-01-03T12:00:00Z" });
+  assert.equal(updated.status, 200);
+  const [replacement] = jobs();
+  assert.notEqual(replacement.id, first.id);
+  assert.equal(replacement.run_at, "2030-01-03T12:00:00.000Z");
+  assert.equal(jobs().length, 1);
+  await updated.body?.cancel();
+
+  database.exec(`CREATE TEMP TRIGGER fail_reminder_job BEFORE INSERT ON jobs
+    BEGIN SELECT RAISE(ABORT, 'Simulated enqueue failure'); END`);
+  t.mock.method(console, "error", () => {});
+  const failed = await send(taskUrl, "PATCH", { remind_at: "2030-01-05T12:00:00Z" });
+  assert.equal(failed.status, 500);
+  await failed.body?.cancel();
+  database.exec("DROP TRIGGER fail_reminder_job");
+  assert.deepEqual(jobs(), [replacement]);
+  assert.equal((await (await request(taskUrl)).json()).remind_at, replacement.run_at);
+
+  const cleared = await send(taskUrl, "PATCH", { remind_at: null });
+  assert.equal(cleared.status, 200);
+  assert.equal(Object.hasOwn(await cleared.json(), "remind_at"), false);
+  assert.deepEqual(jobs(), []);
+
+  const rescheduled = await send(taskUrl, "PATCH", { remind_at: "2030-01-04T12:00:00Z" });
+  assert.equal(rescheduled.status, 200);
+  await rescheduled.body?.cancel();
+  const deleted = await request(taskUrl, { method: "DELETE" });
+  assert.equal(deleted.status, 204);
+  assert.deepEqual(jobs(), []);
+});
+
 test("GET /tasks/{id} finds one task and returns 404 for a missing ID", async (t) => {
   const { database, tasksUrl, userId, request } = await startTaskTestServer(t);
   const id = addTask(database, userId, "Buy milk");

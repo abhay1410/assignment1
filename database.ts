@@ -1,4 +1,5 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { reminderJobSchema, sqliteReminderTriggers } from "./reminder-schema.ts";
 
 export type SqlValue = string | number | null;
 export type DatabaseRow = Record<string, unknown>;
@@ -99,6 +100,11 @@ export function openTaskDatabase(path: string | URL) {
       if (!columns.some((column) => column.name === "ai_generated")) {
         database.exec(`ALTER TABLE tasks ADD COLUMN ${aiGeneratedColumn}`);
       }
+      if (!columns.some((column) => column.name === "remind_at")) {
+        database.exec("ALTER TABLE tasks ADD COLUMN remind_at TEXT");
+      }
+      for (const sql of reminderJobSchema("INTEGER PRIMARY KEY AUTOINCREMENT")) database.exec(sql);
+      database.exec(sqliteReminderTriggers);
     });
     return database;
   } catch (error) {

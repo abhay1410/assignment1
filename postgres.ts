@@ -1,5 +1,6 @@
 import { Pool } from "pg";
 import type { TaskDatabase } from "./database.ts";
+import { postgresReminderTriggers, reminderJobSchema } from "./reminder-schema.ts";
 
 const schema = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -24,6 +25,9 @@ const schema = [
     ai_generated INTEGER NOT NULL DEFAULT 0 CHECK (ai_generated IN (0, 1))
   )`,
   "CREATE INDEX IF NOT EXISTS tasks_by_owner ON tasks (user_id, id)",
+  "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS remind_at TEXT",
+  ...reminderJobSchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
+  ...postgresReminderTriggers,
 ];
 
 export async function openPostgresDatabase(connectionString: string): Promise<TaskDatabase> {
