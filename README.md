@@ -181,6 +181,12 @@ npm.cmd run worker
 
 The worker checks the queue about once a second when idle. SQLite claims jobs in a `BEGIN IMMEDIATE` transaction. PostgreSQL uses `FOR UPDATE SKIP LOCKED` so another worker can skip a locked row. The worker saves a notification, logs its delivery, and marks the job done. `GET /notifications` shows the signed-in user's notifications. On Ctrl+C (`SIGINT`) or `SIGTERM`, the worker stops claiming jobs, finishes its current job, and closes the database connection.
 
+Deleting a task keeps its delivered notifications as history. A notification’s `task_id` can still refer to the original task after it is deleted.
+
+If delivery commits before a concurrent reschedule or cancellation, a notification for the old reminder time can still appear.
+
+On Render, the Blueprint starts the API and worker as separate Node processes in the same Free web service. Both pause when Render spins down the service after 15 minutes without traffic. Reminders due while it sleeps stay queued in PostgreSQL and can arrive late when the next request wakes the service. [Render Free plan limits](https://render.com/docs/free#free-web-services)
+
 ### Retries and dead jobs
 
 A failed delivery records `last_error`, increments `attempts`, and sets the next run time to the current time plus `2^attempts × 5 seconds`. This exponential backoff gives the database time to recover. The four retry delays are 10, 20, 40, and 80 seconds. The fifth failure marks the job `dead`. Those rows stay in `jobs` for inspection and form the dead-letter queue. An unexpected process exit leaves the claim to expire after 60 seconds, so another worker can pick it up.
