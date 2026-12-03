@@ -1,6 +1,6 @@
 import { Pool } from "pg";
 import type { TaskDatabase } from "./database.ts";
-import { postgresReminderTriggers, reminderJobSchema } from "./reminder-schema.ts";
+import { postgresReminderTriggers, reminderDeliverySchema, reminderJobSchema } from "./reminder-schema.ts";
 
 const schema = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -27,6 +27,9 @@ const schema = [
   "CREATE INDEX IF NOT EXISTS tasks_by_owner ON tasks (user_id, id)",
   "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS remind_at TEXT",
   ...reminderJobSchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
+  "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS claim_token TEXT",
+  "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS claimed_until TEXT",
+  ...reminderDeliverySchema,
   ...postgresReminderTriggers,
 ];
 
@@ -35,6 +38,7 @@ export async function openPostgresDatabase(connectionString: string): Promise<Ta
   pool.on("error", () => console.error("An idle PostgreSQL connection closed unexpectedly."));
 
   const database: TaskDatabase = {
+    dialect: "postgres",
     async query(sql, values) {
       const result = await pool.query(sql, values);
       return result.rows;

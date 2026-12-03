@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { createTaskServer } from "../app.ts";
 import type { TaskDatabase } from "../database.ts";
 import { openPostgresDatabase } from "../postgres.ts";
+import { createReminderQueue } from "../reminder-queue.ts";
 
 type Request = (path: string, options?: RequestInit) => Promise<Response>;
 
@@ -99,10 +100,21 @@ test("PostgreSQL preserves an account, session, and tasks across app restarts", 
 
       const [job] = await database.query("SELECT run_at, status FROM jobs WHERE task_id = $1", [saved.task.id]);
       assert.deepEqual(job, { run_at: "2030-01-02T09:00:00.000Z", status: "pending" });
+      const clock = () => Date.parse("2030-01-02T09:00:00Z");
+      const queue = createReminderQueue(database, clock);
+      const secondQueue = createReminderQueue(database, clock);
+      const claims = (await Promise.all([queue.claim(), secondQueue.claim()])).filter((item) => item !== undefined);
+      assert.equal(claims.length, 1);
+      assert.equal(claims[0].taskId, saved.task.id);
+      assert.equal(await queue.deliver(claims[0]), true);
+      await queue.complete(claims[0]);
+      const notifications = await request("/notifications", { headers });
+      assert.equal(notifications.status, 200);
+      assert.deepEqual((await notifications.json()).map((item: { task_id: number }) => item.task_id), [saved.task.id]);
       const cleared = await request(`/tasks/${saved.task.id}`, json("PATCH", { remind_at: null }, saved.cookie));
       assert.equal(cleared.status, 200);
       assert.equal(Object.hasOwn(await cleared.json(), "remind_at"), false);
-      assert.deepEqual(await database.query("SELECT id FROM jobs WHERE task_id = $1", [saved.task.id]), []);
+      assert.deepEqual(await database.query("SELECT status FROM jobs WHERE task_id = $1", [saved.task.id]), [{ status: "done" }]);
     });
   } finally {
     if (accountCreated) {

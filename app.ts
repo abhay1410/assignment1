@@ -375,6 +375,24 @@ export function createTaskServer(
         return;
       }
 
+      if (path === "/notifications") {
+        response.setHeader("Cache-Control", "no-store");
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+        const user = await sessions.currentUser(request);
+        if (typeof user?.id !== "number") {
+          sendJson(response, 401, loginRequired);
+          return;
+        }
+        const notifications = await database.query(`
+          SELECT job_id AS id, task_id, message, created_at FROM notifications
+          WHERE user_id = $1 ORDER BY created_at DESC, job_id DESC`, [user.id]);
+        sendJson(response, 200, notifications);
+        return;
+      }
+
       if (path !== "/tasks" && !path.startsWith("/tasks/")) {
         sendJson(response, 404, { error: "Route not found" });
         return;

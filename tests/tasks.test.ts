@@ -10,6 +10,7 @@ import { compare } from "bcryptjs";
 import { createLoginRateLimiter } from "../accounts.ts";
 import { createTaskServer } from "../app.ts";
 import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
+import { createReminderQueue } from "../reminder-queue.ts";
 import type { TaskParser } from "../smart-add.ts";
 
 async function startTestServer(t: TestContext, parseTask?: TaskParser, database = openTaskDatabase(":memory:"), secureCookies = false) {
@@ -713,6 +714,63 @@ test("Saving a task reminder enqueues, reschedules, or cancels its job", async (
   const deleted = await request(taskUrl, { method: "DELETE" });
   assert.equal(deleted.status, 204);
   assert.deepEqual(jobs(), []);
+});
+
+test("Workers claim only due jobs, recover an abandoned claim, and deliver one private notification", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "task-tracker-worker-"));
+  const path = join(directory, "tasks.sqlite");
+  const { database, tasksUrl, request, send } = await startTaskTestServer(t, undefined, openTaskDatabase(path));
+  const secondConnection = useSqliteDatabase(openTaskDatabase(path));
+  t.after(async () => {
+    await secondConnection.close();
+    await rm(path);
+    await rmdir(directory);
+  });
+  let now = Date.parse("2030-01-02T09:00:00Z");
+  const firstWorker = createReminderQueue(useSqliteDatabase(database), () => now);
+  const secondWorker = createReminderQueue(secondConnection, () => now);
+  const due = await send(tasksUrl, "POST", { title: "Call the plumber", remind_at: "2030-01-02T09:00:00Z" });
+  const future = await send(tasksUrl, "POST", { title: "Buy milk", remind_at: "2030-01-03T09:00:00Z" });
+  assert.equal(due.status, 201);
+  assert.equal(future.status, 201);
+  const dueTask = await due.json();
+  const futureTask = await future.json();
+
+  const firstClaims = await Promise.all([firstWorker.claim(), secondWorker.claim()]);
+  const [claim, ...duplicates] = firstClaims.filter((item) => item !== undefined);
+  assert.ok(claim);
+  assert.equal(claim.taskId, dueTask.id);
+  assert.deepEqual(duplicates, []);
+  assert.equal(await firstWorker.deliver(claim), true);
+
+  now += 59_999;
+  assert.equal(await secondWorker.claim(), undefined);
+  now += 1;
+  const recovered = await secondWorker.claim();
+  assert.ok(recovered);
+  assert.equal(recovered.id, claim.id);
+  assert.notEqual(recovered.token, claim.token);
+  await firstWorker.complete(claim);
+  const status = () => database.prepare("SELECT status FROM jobs WHERE id = ?").get(claim.id)?.status;
+  assert.equal(status(), "running");
+  assert.equal(await secondWorker.deliver(recovered), false);
+  await secondWorker.complete(recovered);
+  assert.equal(status(), "done");
+  assert.equal(database.prepare("SELECT COUNT(*) AS count FROM deliveries").get()?.count, 1);
+  assert.equal(database.prepare("SELECT status FROM jobs WHERE task_id = ?").get(futureTask.id)?.status, "pending");
+
+  const url = new URL("/notifications", tasksUrl);
+  const owner = await request(url);
+  assert.equal(owner.status, 200);
+  assert.deepEqual(await owner.json(), [{
+    id: claim.id, task_id: dueTask.id, message: "Reminder: Call the plumber", created_at: "2030-01-02T09:00:00.000Z",
+  }]);
+  const other = addSession(database, "unrelated-notifications@example.com");
+  const filtered = await fetch(url, { headers: { Cookie: other.cookie } });
+  assert.deepEqual(await filtered.json(), []);
+  const unauthorized = await fetch(url);
+  assert.equal(unauthorized.status, 401);
+  await unauthorized.body?.cancel();
 });
 
 test("GET /tasks/{id} finds one task and returns 404 for a missing ID", async (t) => {

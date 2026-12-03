@@ -19,6 +19,23 @@ export function reminderJobSchema(idColumn: string) {
   ];
 }
 
+export const reminderDeliverySchema = [
+  `CREATE INDEX IF NOT EXISTS jobs_expired_claims ON jobs (claimed_until, id)
+    WHERE status = 'running'`,
+  `CREATE TABLE IF NOT EXISTS deliveries (
+    job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    delivered_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS notifications (
+    job_id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    task_id INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  "CREATE INDEX IF NOT EXISTS notifications_by_user ON notifications (user_id, created_at, job_id)",
+];
+
 export const sqliteReminderTriggers = `
   CREATE TRIGGER IF NOT EXISTS tasks_schedule_reminder_after_insert
   AFTER INSERT ON tasks WHEN NEW.remind_at IS NOT NULL

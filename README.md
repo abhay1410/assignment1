@@ -132,6 +132,7 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | `POST` | `/auth/logout` | End an active session and clear its cookie. Returns `204`. |
 | `POST` | `/tasks` | Create a task. Returns `201` with the new task and its address in `Location`. |
 | `POST` | `/tasks/parse` | Send `{text}` and get a suggested `{title, description}`. Add `?multiple=true` to get `{tasks: [...]}`. |
+| `GET` | `/notifications` | List the signed-in user's notifications. |
 | `GET` | `/tasks` | List tasks in ID order. Returns `200` with an array. |
 | `GET` | `/tasks/{id}` | Read one task. Returns `200` with the task. |
 | `PUT` | `/tasks/{id}` | Replace the task's editable fields. Returns `200` with the updated task. |
@@ -143,7 +144,7 @@ Creating or replacing a single task requires a non-empty `title`. An omitted `de
 
 After a successful parse, the server keeps the validated suggestions for up to five minutes and returns a one-use code in the `Smart-Add-Token` header. The same account can send `{"smartAddToken":"..."}` to `POST /tasks` to save those suggestions. The server assigns `source: "smart_add"` in the saved task response. A single task returns `201` with its address in `Location`. Several tasks are saved together and return `201` with `{tasks: [...]}`.
 
-`PATCH` accepts any combination of `title`, `description`, and `status`, with at least one field required. Omitted fields keep their current values. Send `{"description":null}` to clear a description. Both update methods keep the task's ID and creation time.
+`PATCH` accepts any combination of `title`, `description`, `status`, and `remind_at`, with at least one field required. Omitted fields keep their current values. Send `{"description":null}` to clear a description. Both update methods keep the task's ID and creation time.
 
 A missing task or unknown path returns `404`. Using an unsupported method on a task route returns `405` with an `Allow` header listing the supported methods. Invalid task fields or query values return `422`. Malformed JSON returns `400`. Requests with a body for `POST`, `PUT`, or `PATCH` must use `Content-Type: application/json` and stay within 64 KiB.
 
@@ -170,7 +171,15 @@ curl.exe -i --cookie $cookies -X POST "$api/auth/logout"
 
 Send `remind_at` in `POST /tasks` or `PATCH /tasks/{id}` to schedule a reminder. Use an ISO date and time with a timezone, such as `2030-01-02T09:00:00+05:30`. The API returns the time in UTC. Send `{"remind_at":null}` to clear the reminder. An omitted field leaves the schedule alone on an update.
 
-The API is the producer. It saves the task and puts the reminder in the `jobs` table as part of the same database write. The database creates or replaces the pending job when the reminder changes and removes the job when the reminder is cleared. A worker will use `run_at` to decide when to pick up a job.
+The API is the producer. It saves the task and puts the reminder in the `jobs` table as part of the same database write. The database creates or replaces an active job when the reminder changes and removes the active job when the reminder is cleared.
+
+Run the API and worker in separate terminals. Give both processes the same `TASKS_DB_PATH` or `DATABASE_URL` so they share the queue.
+
+```powershell
+npm.cmd run worker
+```
+
+The worker checks the queue about once a second when idle. SQLite claims jobs in a `BEGIN IMMEDIATE` transaction. PostgreSQL uses `FOR UPDATE SKIP LOCKED` so another worker can skip a locked row. If a worker stops before finishing, a 60-second claim expires and the job can be picked up again. The worker saves a notification, logs its delivery, and marks the job done. `GET /notifications` shows the signed-in user's notifications. Press Ctrl+C to stop the worker after it finishes its current job.
 
 ## Task list cache
 

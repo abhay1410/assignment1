@@ -1,11 +1,12 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { reminderJobSchema, sqliteReminderTriggers } from "./reminder-schema.ts";
+import { reminderDeliverySchema, reminderJobSchema, sqliteReminderTriggers } from "./reminder-schema.ts";
 
 export type SqlValue = string | number | null;
 export type DatabaseRow = Record<string, unknown>;
 export type SqlStatement = { sql: string; values?: SqlValue[] };
 
 export interface TaskDatabase {
+  readonly dialect: "sqlite" | "postgres";
   query(sql: string, values?: SqlValue[]): Promise<DatabaseRow[]>;
   transaction(statements: SqlStatement[]): Promise<DatabaseRow[][]>;
   close(): void | Promise<void>;
@@ -42,6 +43,7 @@ export function useSqliteDatabase(database: DatabaseSync): TaskDatabase {
   }
 
   return {
+    dialect: "sqlite",
     async query(sql, values) {
       return query(sql, values);
     },
@@ -104,6 +106,11 @@ export function openTaskDatabase(path: string | URL) {
         database.exec("ALTER TABLE tasks ADD COLUMN remind_at TEXT");
       }
       for (const sql of reminderJobSchema("INTEGER PRIMARY KEY AUTOINCREMENT")) database.exec(sql);
+      const jobColumns = database.prepare("PRAGMA table_info(jobs)").all();
+      for (const name of ["claim_token", "claimed_until"]) {
+        if (!jobColumns.some((column) => column.name === name)) database.exec(`ALTER TABLE jobs ADD COLUMN ${name} TEXT`);
+      }
+      for (const sql of reminderDeliverySchema) database.exec(sql);
       database.exec(sqliteReminderTriggers);
     });
     return database;
