@@ -9,14 +9,16 @@
     "start": "node server.ts",
     "worker": "node worker.ts",
     "benchmark": "node benchmarks/tasks.ts",
-    "test": "node --test tests/tasks.test.ts tests/postgres.test.ts tests/task-list-cache.test.ts tests/reminder-worker.test.ts"
+    "test": "node --test tests/tasks.test.ts tests/postgres.test.ts tests/task-list-cache.test.ts tests/reminder-worker.test.ts tests/websocket.test.ts"
   },
   "dependencies": {
     "bcryptjs": "3.0.3",
     "pg": "^8.23.1",
+    "ws": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/pg": "^8.23.1"
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2"
   }
 }

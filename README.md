@@ -126,6 +126,7 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | `GET` | `/` | Open the private task tracker or redirect to sign-in. |
 | `GET` | `/login`, `/signup` | Open the browser sign-in or signup form. |
 | `GET` | `/healthz` | Check whether the server is responding. Returns `200` without a session. |
+| `GET` | `/ws` | Open a WebSocket with a valid session. Returns `101` on upgrade, `401` without a session, or `426` for a plain HTTP request. |
 | `POST` | `/auth/signup` | Create an account. Returns `201` with public account fields. |
 | `POST` | `/auth/login` | Sign in. Returns `200` with the account and sets a session cookie. |
 | `GET`, `HEAD` | `/auth/me` | Check which account is signed in. Returns `401` without an active session. |
@@ -194,6 +195,12 @@ A failed delivery records `last_error`, increments `attempts`, and sets the next
 ### Delivery guarantees
 
 A worker can crash after saving a notification and before marking the job `done`, so processing can happen more than once. In [`reminder-queue.ts`](reminder-queue.ts), `deliver` saves the notification and its unique `deliveries.job_id` record in the same transaction. When a worker reclaims the job, it finds that record and skips writing a second notification. We use at-least-once processing with an idempotent database write to get one stored notification per successfully delivered job.
+
+## WebSocket connections
+
+A WebSocket starts as `GET /ws` with headers that ask the server to switch protocols. The browser includes the existing session cookie, and the server checks the session and the browser's origin before accepting. A successful handshake returns `101 Switching Protocols`. Use `ws://` for local HTTP and `wss://` for deployed HTTPS. See the [WebSocket opening handshake specification](https://www.rfc-editor.org/rfc/rfc6455#section-4).
+
+The server groups open connections by account ID. Two tabs signed in to the same account can each have a connection. Every 30 seconds the server sends a ping. If a connection has yet to reply with a pong by the next check, the server drops it and removes it from the registry. The server also removes connections when they close normally.
 
 ## Task list cache
 

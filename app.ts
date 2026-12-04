@@ -5,6 +5,7 @@ import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } f
 import type { DatabaseRow, TaskDatabase } from "./database.ts";
 import { createSessionStore } from "./sessions.ts";
 import { createTaskListCache, type TaskListQuery } from "./task-list-cache.ts";
+import { attachTaskSockets } from "./task-sockets.ts";
 import {
   createSmartAddDraftStore,
   omitRepeatedDescription,
@@ -223,7 +224,7 @@ export function createTaskServer(
   database: TaskDatabase,
   parseTask?: TaskParser,
   secureCookies = false,
-  { cacheEnabled = true }: { cacheEnabled?: boolean } = {},
+  { cacheEnabled = true, heartbeatMs }: { cacheEnabled?: boolean; heartbeatMs?: number } = {},
 ) {
   const accounts = createAccountStore(database);
   const loginRetryAfter = createLoginRateLimiter();
@@ -265,10 +266,19 @@ export function createTaskServer(
   `;
   const deleteTask = "DELETE FROM tasks WHERE id = CAST($1 AS BIGINT) AND user_id = $2 RETURNING id";
 
-  return createServer(async (request, response) => {
+  const server = createServer(async (request, response) => {
     try {
       const target = request.url ?? "";
       const path = target.split("?", 1)[0];
+      if (path === "/ws") {
+        if (request.method !== "GET") {
+          sendMethodNotAllowed(response, "GET");
+          return;
+        }
+        response.setHeader("Upgrade", "websocket");
+        sendJson(response, 426, { error: "A WebSocket connection is required." });
+        return;
+      }
       if (path === "/healthz") {
         response.setHeader("Cache-Control", "no-store");
         if (request.method !== "GET" && request.method !== "HEAD") {
@@ -582,4 +592,10 @@ export function createTaskServer(
       }
     }
   });
+
+  const closeTaskSockets = attachTaskSockets(server, async (request) => {
+    const user = await sessions.currentUser(request);
+    return typeof user?.id === "number" ? user.id : undefined;
+  }, secureCookies, heartbeatMs);
+  return Object.assign(server, { closeTaskSockets });
 }
