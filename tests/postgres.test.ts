@@ -103,7 +103,8 @@ test("PostgreSQL preserves an account, session, and tasks across app restarts", 
       const socketUrl = new URL("/ws", owner.url);
       socketUrl.protocol = "ws:";
       const socket = new WebSocket(socketUrl, { headers });
-      await once(socket, "open");
+      const [baseline] = await Promise.all([once(socket, "message"), once(socket, "open")]);
+      assert.deepEqual(JSON.parse(baseline[0].toString()), { type: "task_ready", sequence: 0 });
 
       const [job] = await database.query("SELECT run_at, status FROM jobs WHERE task_id = $1", [saved.task.id]);
       assert.deepEqual(job, { run_at: "2030-01-02T09:00:00.000Z", status: "pending" });
@@ -123,7 +124,9 @@ test("PostgreSQL preserves an account, session, and tasks across app restarts", 
       assert.equal(cleared.status, 200);
       const clearedTask = await cleared.json();
       assert.equal(Object.hasOwn(clearedTask, "remind_at"), false);
-      assert.deepEqual(JSON.parse((await change)[0].toString()), { type: "task_changed", action: "updated", task: clearedTask });
+      assert.deepEqual(JSON.parse((await change)[0].toString()), {
+        type: "task_changed", sequence: 1, action: "updated", task: clearedTask,
+      });
       assert.deepEqual(await database.query("SELECT status FROM jobs WHERE task_id = $1", [saved.task.id]), [{ status: "done" }]);
 
       const scheduled = await request(`/tasks/${saved.task.id}`, json("PATCH", {

@@ -30,6 +30,8 @@ const signOutButton = document.querySelector("#sign-out");
 
 let activeStatus = "";
 let listRequest;
+let requiredListRevision = 0;
+let loadedListRevision = 0;
 let mutating = false;
 let redirectingToLogin = false;
 let taskSocket;
@@ -149,7 +151,7 @@ function applyTaskChange({ action, task }) {
 async function loadTasks({ clearList = false } = {}) {
   listRequest?.controller.abort();
   const controller = new AbortController();
-  const request = { controller, changes: [] };
+  const request = { controller, changes: [], revision: requiredListRevision };
   listRequest = request;
 
   if (clearList) {
@@ -168,6 +170,7 @@ async function loadTasks({ clearList = false } = {}) {
       renderTasks(tasks);
       // A change can arrive while the HTTP snapshot is on its way.
       for (const change of request.changes) applyTaskChange(change);
+      loadedListRevision = request.revision;
     }
   } catch (error) {
     if (!controller.signal.aborted && !redirectingToLogin) {
@@ -179,8 +182,13 @@ async function loadTasks({ clearList = false } = {}) {
       listRequest = undefined;
       loading.hidden = true;
       list.setAttribute("aria-busy", "false");
+      if (request.revision < requiredListRevision) refreshStaleTaskList();
     }
   }
+}
+
+function refreshStaleTaskList() {
+  if (!redirectingToLogin && !listRequest && loadedListRevision < requiredListRevision) loadTasks();
 }
 
 function connectTaskSocket() {
@@ -189,6 +197,7 @@ function connectTaskSocket() {
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(`${protocol}//${location.host}/ws`);
   taskSocket = socket;
+  let lastSequence;
 
   socket.addEventListener("open", () => {
     if (socket !== taskSocket) return;
@@ -203,10 +212,26 @@ function connectTaskSocket() {
     } catch {
       return;
     }
-    if (change?.type !== "task_changed" || !Number.isSafeInteger(change.task?.id)) return;
+    if (!Number.isSafeInteger(change?.sequence) || change.sequence < 0) return;
+    const { sequence } = change;
+    if (change.type === "task_ready") {
+      lastSequence ??= sequence;
+      return;
+    }
+    if (change.type === "task_sync") {
+      if (sequence > (lastSequence ?? 0)) requiredListRevision++;
+      lastSequence = Math.max(lastSequence ?? 0, sequence);
+      refreshStaleTaskList();
+      return;
+    }
+    if (change.type !== "task_changed" || !Number.isSafeInteger(change.task?.id)) return;
     if (!["created", "updated", "deleted"].includes(change.action)) return;
+    if (lastSequence !== undefined && sequence <= lastSequence) return;
+    if (lastSequence === undefined || sequence !== lastSequence + 1) requiredListRevision++;
+    lastSequence = sequence;
     listRequest?.changes.push(change);
     applyTaskChange(change);
+    refreshStaleTaskList();
   });
   socket.addEventListener("close", ({ code }) => {
     if (socket !== taskSocket) return;

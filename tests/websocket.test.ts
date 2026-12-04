@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { once } from "node:events";
+import { on, once } from "node:events";
 import { test, type TestContext } from "node:test";
 import WebSocket from "ws";
 import { createTaskServer } from "../app.ts";
@@ -51,8 +51,12 @@ async function startSocketServer(t: TestContext, heartbeatMs?: number, parseTask
       const socket = new WebSocket(socketUrl, { origin, headers: { Cookie: cookie } });
       const messages: unknown[] = [];
       socket.on("message", (data) => messages.push(JSON.parse(data.toString())));
-      await once(socket, "open");
+      const [baseline] = await Promise.all([once(socket, "message"), once(socket, "open")]);
+      const ready = JSON.parse(baseline[0].toString());
+      assert.equal(ready.type, "task_ready");
+      messages.shift();
       return {
+        ready,
         socket,
         messages,
         async readMessages() {
@@ -143,14 +147,21 @@ test("task writes reach both sockets for the owner and are private to that accou
   assert.equal((await request(owner, path, "DELETE")).status, 204);
 
   const expected = [
-    { type: "task_changed", action: "created", task: created },
-    { type: "task_changed", action: "updated", task: replaced },
-    { type: "task_changed", action: "updated", task: updated },
-    { type: "task_changed", action: "deleted", task: updated },
+    { type: "task_changed", sequence: 1, action: "created", task: created },
+    { type: "task_changed", sequence: 2, action: "updated", task: replaced },
+    { type: "task_changed", sequence: 3, action: "updated", task: updated },
+    { type: "task_changed", sequence: 4, action: "deleted", task: updated },
   ];
   assert.deepEqual(await first.readMessages(), expected);
   assert.deepEqual(await second.readMessages(), expected);
   assert.deepEqual(await unrelated.readMessages(), []);
+
+  const otherWrite = await request(other, "/tasks", "POST", { title: "Other account's first event" });
+  assert.equal(otherWrite.status, 201);
+  assert.deepEqual(await unrelated.readMessages(), [
+    { type: "task_changed", sequence: 1, action: "created", task: await otherWrite.json() },
+  ]);
+  assert.deepEqual(await first.readMessages(), []);
 });
 
 test("a Smart Add batch publishes each saved task and a closed socket receives nothing further", { timeout: 5000 }, async (t) => {
@@ -174,7 +185,9 @@ test("a Smart Add batch publishes each saved task and a closed socket receives n
   assert.equal(create.status, 201);
   const { tasks } = await create.json();
   assert.equal(tasks.length, 2);
-  assert.deepEqual(await open.readMessages(), tasks.map((task: unknown) => ({ type: "task_changed", action: "created", task })));
+  assert.deepEqual(await open.readMessages(), tasks.map((task: unknown, index: number) => ({
+    type: "task_changed", sequence: index + 1, action: "created", task,
+  })));
   assert.deepEqual(disconnected.messages, []);
 });
 
@@ -189,6 +202,26 @@ test("logout closes the revoked session's socket while a different session for t
 
   const create = await request(active, "/tasks", "POST", { title: "Still connected" });
   assert.equal(create.status, 201);
-  assert.deepEqual(await otherTab.readMessages(), [{ type: "task_changed", action: "created", task: await create.json() }]);
+  assert.deepEqual(await otherTab.readMessages(), [
+    { type: "task_changed", sequence: 1, action: "created", task: await create.json() },
+  ]);
   assert.deepEqual(oldTab.messages, []);
+});
+
+test("joining tabs get the current sequence and the heartbeat confirms the latest write", { timeout: 5000 }, async (t) => {
+  const { connect, request, sessionCookie } = await startSocketServer(t, 100);
+  const cookie = sessionCookie();
+  const original = await connect(cookie);
+  assert.deepEqual(original.ready, { type: "task_ready", sequence: 0 });
+
+  const created = await request(cookie, "/tasks", "POST", { title: "Check the latest sequence" });
+  assert.equal(created.status, 201);
+  await created.json();
+  const joining = await connect(cookie);
+  assert.deepEqual(joining.ready, { type: "task_ready", sequence: 1 });
+
+  for await (const [data] of on(original.socket, "message", { signal: t.signal })) {
+    const frame = JSON.parse(data.toString());
+    if (frame.type === "task_sync" && frame.sequence === 1) return;
+  }
 });

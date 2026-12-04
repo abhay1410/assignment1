@@ -4,6 +4,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { SessionIdentity } from "./sessions.ts";
 
 export type TaskChangeAction = "created" | "updated" | "deleted";
+type TaskFeed = { sequence: number; sockets: Map<WebSocket, SessionIdentity> };
 const maxBufferedBytes = 256 * 1024;
 
 function rejectUpgrade(socket: Duplex, status: "401 Unauthorized" | "403 Forbidden" | "404 Not Found" | "503 Service Unavailable") {
@@ -23,6 +24,20 @@ function allowsOrigin(request: IncomingMessage, secure: boolean) {
   }
 }
 
+function sendFrame(connection: WebSocket, message: string) {
+  if (connection.bufferedAmount > maxBufferedBytes) {
+    connection.terminate();
+    return;
+  }
+  connection.send(message, (error) => {
+    if (error) connection.terminate();
+  });
+}
+
+function syncFrame(type: "task_ready" | "task_sync", sequence: number) {
+  return JSON.stringify({ type, sequence });
+}
+
 export function attachTaskSockets(
   server: Server,
   authenticate: (request: IncomingMessage) => Promise<SessionIdentity | undefined>,
@@ -30,7 +45,7 @@ export function attachTaskSockets(
   heartbeatMs = 30_000,
 ) {
   const websocketServer = new WebSocketServer({ noServer: true, clientTracking: false, maxPayload: 1024 });
-  const socketsByUser = new Map<number, Map<WebSocket, SessionIdentity>>();
+  const feedsByUser = new Map<number, TaskFeed>();
   const awaitingPong = new WeakSet<WebSocket>();
   let revocationVersion = 0;
   let closing = false;
@@ -74,24 +89,27 @@ export function attachTaskSockets(
     const identity = session;
     websocketServer.handleUpgrade(request, socket, head, (connection) => {
       socket.off("error", onSocketError);
-      const userSockets = socketsByUser.get(identity.userId) ?? new Map<WebSocket, SessionIdentity>();
-      userSockets.set(connection, identity);
-      socketsByUser.set(identity.userId, userSockets);
+      const feed = feedsByUser.get(identity.userId) ?? { sequence: 0, sockets: new Map<WebSocket, SessionIdentity>() };
+      feed.sockets.set(connection, identity);
+      feedsByUser.set(identity.userId, feed);
 
       connection.on("pong", () => awaitingPong.delete(connection));
       connection.on("error", () => connection.terminate());
       connection.once("close", () => {
-        userSockets.delete(connection);
-        if (userSockets.size === 0) socketsByUser.delete(identity.userId);
+        feed.sockets.delete(connection);
+        if (feed.sockets.size === 0) feedsByUser.delete(identity.userId);
       });
+      sendFrame(connection, syncFrame("task_ready", feed.sequence));
     });
   });
 
   const heartbeat = setInterval(() => {
-    for (const userSockets of socketsByUser.values()) {
-      for (const [connection, session] of userSockets) {
+    const now = Date.now();
+    for (const { sequence, sockets } of feedsByUser.values()) {
+      const checkpoint = syncFrame("task_sync", sequence);
+      for (const [connection, session] of sockets) {
         if (connection.readyState !== WebSocket.OPEN) continue;
-        if (session.expiresAt <= Date.now()) {
+        if (session.expiresAt <= now) {
           connection.close(1008, "Session expired");
           continue;
         }
@@ -101,31 +119,30 @@ export function attachTaskSockets(
         }
         awaitingPong.add(connection);
         connection.ping();
+        sendFrame(connection, checkpoint);
       }
     }
   }, heartbeatMs).unref();
 
   function broadcast(userId: number, action: TaskChangeAction, task: Record<string, unknown>) {
-    const userSockets = socketsByUser.get(userId);
-    if (!userSockets) return;
-    const message = JSON.stringify({ type: "task_changed", action, task });
+    const feed = feedsByUser.get(userId);
+    if (!feed) return;
+    const message = JSON.stringify({ type: "task_changed", sequence: ++feed.sequence, action, task });
     const now = Date.now();
-    for (const [connection, session] of userSockets) {
+    for (const [connection, session] of feed.sockets) {
       if (connection.readyState !== WebSocket.OPEN) continue;
       if (session.expiresAt <= now) {
         connection.close(1008, "Session expired");
-      } else if (connection.bufferedAmount > maxBufferedBytes) {
-        connection.terminate();
       } else {
-        connection.send(message);
+        sendFrame(connection, message);
       }
     }
   }
 
   function closeSession(sessionHash: string) {
     revocationVersion++;
-    for (const userSockets of socketsByUser.values()) {
-      for (const [connection, session] of userSockets) {
+    for (const { sockets } of feedsByUser.values()) {
+      for (const [connection, session] of sockets) {
         if (session.sessionHash === sessionHash) connection.close(1008, "Session ended");
       }
     }
@@ -135,8 +152,8 @@ export function attachTaskSockets(
     if (closing) return;
     closing = true;
     clearInterval(heartbeat);
-    for (const userSockets of socketsByUser.values()) {
-      for (const connection of userSockets.keys()) connection.terminate();
+    for (const { sockets } of feedsByUser.values()) {
+      for (const connection of sockets.keys()) connection.terminate();
     }
     websocketServer.close();
   }
