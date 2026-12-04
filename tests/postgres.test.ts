@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { test } from "node:test";
+import WebSocket from "ws";
 import { createTaskServer } from "../app.ts";
 import type { TaskDatabase } from "../database.ts";
 import { openPostgresDatabase } from "../postgres.ts";
@@ -25,6 +26,7 @@ async function withServer<T>(connectionString: string, run: (request: Request, d
   } finally {
     try {
       if (server.listening) {
+        server.closeTaskSockets();
         await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
       }
     } finally {
@@ -41,7 +43,7 @@ function json(method: string, body: object, cookie?: string) {
 
 const connectionString = process.env.TEST_DATABASE_URL;
 
-test("PostgreSQL preserves an account, session, and tasks across app restarts", { skip: !connectionString }, async () => {
+test("PostgreSQL preserves an account, session, and tasks across app restarts", { skip: !connectionString, timeout: 20_000 }, async () => {
   assert.ok(connectionString);
   const email = `postgres-check-${randomUUID()}@example.com`;
   const credentials = { email, password: "postgres-check-password" };
@@ -98,6 +100,11 @@ test("PostgreSQL preserves an account, session, and tasks across app restarts", 
       assert.equal(finished.status, 200);
       assert.deepEqual(await finished.json(), [{ ...saved.task, status: "done" }]);
 
+      const socketUrl = new URL("/ws", owner.url);
+      socketUrl.protocol = "ws:";
+      const socket = new WebSocket(socketUrl, { headers });
+      await once(socket, "open");
+
       const [job] = await database.query("SELECT run_at, status FROM jobs WHERE task_id = $1", [saved.task.id]);
       assert.deepEqual(job, { run_at: "2030-01-02T09:00:00.000Z", status: "pending" });
       const clock = () => Date.parse("2030-01-02T09:00:00Z");
@@ -111,9 +118,12 @@ test("PostgreSQL preserves an account, session, and tasks across app restarts", 
       const notifications = await request("/notifications", { headers });
       assert.equal(notifications.status, 200);
       assert.deepEqual((await notifications.json()).map((item: { task_id: number }) => item.task_id), [saved.task.id]);
+      const change = once(socket, "message");
       const cleared = await request(`/tasks/${saved.task.id}`, json("PATCH", { remind_at: null }, saved.cookie));
       assert.equal(cleared.status, 200);
-      assert.equal(Object.hasOwn(await cleared.json(), "remind_at"), false);
+      const clearedTask = await cleared.json();
+      assert.equal(Object.hasOwn(clearedTask, "remind_at"), false);
+      assert.deepEqual(JSON.parse((await change)[0].toString()), { type: "task_changed", action: "updated", task: clearedTask });
       assert.deepEqual(await database.query("SELECT status FROM jobs WHERE task_id = $1", [saved.task.id]), [{ status: "done" }]);
 
       const scheduled = await request(`/tasks/${saved.task.id}`, json("PATCH", {

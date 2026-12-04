@@ -32,10 +32,14 @@ let activeStatus = "";
 let listRequest;
 let mutating = false;
 let redirectingToLogin = false;
+let taskSocket;
+let reconnectTimer;
+let reconnectDelay = 1000;
 
 function returnToLogin() {
   if (redirectingToLogin) return;
   redirectingToLogin = true;
+  stopTaskSocket();
   list.replaceChildren();
   accountEmail.textContent = "";
   location.replace("/login");
@@ -88,44 +92,65 @@ function setMutating(value) {
   mutating = value;
   addButton.disabled = value;
   smartButton.disabled = value;
-  for (const button of list.querySelectorAll("button")) {
-    const completed = button.dataset.action === "complete" && button.closest("li").dataset.status === "done";
-    button.disabled = value || completed;
+  for (const card of list.children) updateTaskButtons(card);
+}
+
+function updateTaskButtons(card) {
+  for (const button of card.querySelectorAll("button")) {
+    const completed = button.dataset.action === "complete" && card.dataset.status === "done";
+    button.disabled = mutating || completed;
   }
+}
+
+function renderTaskCard(task, card = template.content.firstElementChild.cloneNode(true)) {
+  card.dataset.id = task.id;
+  card.dataset.status = task.status;
+  card.querySelector(".status-label").textContent = statusLabels[task.status];
+  card.querySelector(".ai-badge").hidden = task.source !== "smart_add";
+  card.querySelector(".task-title").textContent = task.title;
+
+  const description = card.querySelector(".task-description");
+  description.textContent = task.description ?? "";
+  description.hidden = !description.textContent;
+  for (const button of card.querySelectorAll("button")) {
+    button.setAttribute("aria-label", `${button.textContent}: ${task.title}`);
+  }
+  updateTaskButtons(card);
+  return card;
 }
 
 function renderTasks(tasks) {
   const cards = document.createDocumentFragment();
-  for (const task of tasks) {
-    const card = template.content.firstElementChild.cloneNode(true);
-    card.dataset.id = task.id;
-    card.dataset.status = task.status;
-    card.querySelector(".status-label").textContent = statusLabels[task.status];
-    card.querySelector(".ai-badge").hidden = task.source !== "smart_add";
-    card.querySelector(".task-title").textContent = task.title;
-
-    const description = card.querySelector(".task-description");
-    description.textContent = task.description ?? "";
-    description.hidden = !description.textContent;
-
-    for (const button of card.querySelectorAll("button")) {
-      button.setAttribute("aria-label", `${button.textContent}: ${task.title}`);
-    }
-    cards.append(card);
-  }
-
+  for (const task of tasks) cards.append(renderTaskCard(task));
   list.replaceChildren(cards);
-  setMutating(mutating);
-  showMessage(taskCount, String(tasks.length));
-  if (tasks.length === 0) {
-    showMessage(empty, activeStatus ? "No tasks match this filter." : "No tasks yet. Add one to get started.");
+  updateListSummary();
+}
+
+function updateListSummary() {
+  const count = list.childElementCount;
+  showMessage(taskCount, String(count));
+  const emptyMessage = activeStatus ? "No tasks match this filter." : "No tasks yet. Add one to get started.";
+  showMessage(empty, count === 0 ? emptyMessage : "");
+}
+
+function applyTaskChange({ action, task }) {
+  const card = list.querySelector(`[data-id="${task.id}"]`);
+  if (action === "deleted" || (activeStatus && task.status !== activeStatus)) {
+    card?.remove();
+  } else if (card) {
+    renderTaskCard(task, card);
+  } else {
+    const nextCard = Array.from(list.children).find((entry) => Number(entry.dataset.id) > task.id);
+    list.insertBefore(renderTaskCard(task), nextCard ?? null);
   }
+  updateListSummary();
 }
 
 async function loadTasks({ clearList = false } = {}) {
-  listRequest?.abort();
+  listRequest?.controller.abort();
   const controller = new AbortController();
-  listRequest = controller;
+  const request = { controller, changes: [] };
+  listRequest = request;
 
   if (clearList) {
     list.replaceChildren();
@@ -139,20 +164,73 @@ async function loadTasks({ clearList = false } = {}) {
   const query = activeStatus ? `?${new URLSearchParams({ status: activeStatus })}` : "";
   try {
     const tasks = await requestApi(`/tasks${query}`, { signal: controller.signal });
-    if (!controller.signal.aborted && !redirectingToLogin) renderTasks(tasks);
+    if (!controller.signal.aborted && !redirectingToLogin) {
+      renderTasks(tasks);
+      // A change can arrive while the HTTP snapshot is on its way.
+      for (const change of request.changes) applyTaskChange(change);
+    }
   } catch (error) {
     if (!controller.signal.aborted && !redirectingToLogin) {
       listProblem.hidden = false;
       listError.textContent = `Could not load tasks. ${error.message}`;
     }
   } finally {
-    if (listRequest === controller) {
+    if (listRequest === request) {
       listRequest = undefined;
       loading.hidden = true;
       list.setAttribute("aria-busy", "false");
     }
   }
 }
+
+function connectTaskSocket() {
+  reconnectTimer = undefined;
+  if (redirectingToLogin || taskSocket) return;
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(`${protocol}//${location.host}/ws`);
+  taskSocket = socket;
+
+  socket.addEventListener("open", () => {
+    if (socket !== taskSocket) return;
+    reconnectDelay = 1000;
+    loadTasks();
+  });
+  socket.addEventListener("message", ({ data }) => {
+    if (socket !== taskSocket) return;
+    let change;
+    try {
+      change = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (change?.type !== "task_changed" || !Number.isSafeInteger(change.task?.id)) return;
+    if (!["created", "updated", "deleted"].includes(change.action)) return;
+    listRequest?.changes.push(change);
+    applyTaskChange(change);
+  });
+  socket.addEventListener("close", ({ code }) => {
+    if (socket !== taskSocket) return;
+    taskSocket = undefined;
+    if (code === 1008) {
+      returnToLogin();
+      return;
+    }
+    reconnectTimer = setTimeout(connectTaskSocket, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 30_000);
+  });
+}
+
+function stopTaskSocket() {
+  clearTimeout(reconnectTimer);
+  const socket = taskSocket;
+  taskSocket = undefined;
+  socket?.close();
+}
+
+window.addEventListener("pagehide", stopTaskSocket);
+window.addEventListener("pageshow", ({ persisted }) => {
+  if (persisted) connectTaskSocket();
+});
 
 filters.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-status]");
@@ -311,3 +389,4 @@ requestApi("/auth/me").then((account) => {
   }
 });
 loadTasks();
+connectTaskSocket();

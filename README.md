@@ -202,6 +202,14 @@ A WebSocket starts as `GET /ws` with headers that ask the server to switch proto
 
 The server groups open connections by account ID. Two tabs signed in to the same account can each have a connection. Every 30 seconds the server sends a ping. If a connection has yet to reply with a pong by the next check, the server drops it and removes it from the registry. The server also removes connections when they close normally.
 
+After a task write commits, the server sends `{ "type": "task_changed", "action": "created" | "updated" | "deleted", "task": ... }` to that account's connections. Smart Add sends one event per saved task. The browser fetches `GET /tasks` on first load and then applies events to the visible list, including removing cards that move out of the selected status filter. Logging out closes the connections for that session.
+
+Try it with two tabs signed in to the same account. Add a task in the first tab and watch it appear in the second tab without refreshing. Mark it done, then delete it, and check that the second tab follows each change. The browser's Network panel lists `/ws` under **WS** and shows the messages as they arrive.
+
+When the connection drops, the browser waits 1, 2, 4 seconds and keeps doubling the wait up to 30 seconds. On reconnect it fetches the current list again. Events are sent to the connections open at the time, so an offline tab can miss them. A fresh list brings that tab up to date without saving and replaying every event.
+
+With two app instances, a write may go to instance A while a tab's socket is connected to instance B. A only knows about its own connections, just as Day 6's in-memory cache only knows about its own cached lists. Redis Pub/Sub or a message broker can relay each committed change to both instances. Each instance would fan out to its local sockets and invalidate its cached lists for the affected account, or both instances could use a shared cache.
+
 ## Task list cache
 
 `GET /tasks` checks the signed-in user's cache before querying the task list in the database. The cache key includes the user ID, status filter, limit, and offset. A list expires 30 seconds after it is loaded. The `X-Cache` header reports `HIT` for a cached result and `MISS` when the result requires a database load. Every request still checks the session.

@@ -5,20 +5,25 @@ import { test, type TestContext } from "node:test";
 import WebSocket from "ws";
 import { createTaskServer } from "../app.ts";
 import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
+import type { TaskParser } from "../smart-add.ts";
 
-async function startSocketServer(t: TestContext, heartbeatMs?: number) {
+async function startSocketServer(t: TestContext, heartbeatMs?: number, parseTask?: TaskParser) {
   const database = openTaskDatabase(":memory:");
-  const { lastInsertRowid: userId } = database.prepare("INSERT INTO users (email, password_hash) VALUES (?, ?)")
-    .run("socket-owner@example.com", "unused-test-hash");
+  function addUser(email: string) {
+    const { lastInsertRowid } = database.prepare("INSERT INTO users (email, password_hash) VALUES (?, ?)")
+      .run(email, "unused-test-hash");
+    return lastInsertRowid;
+  }
+  const ownerId = addUser("socket-owner@example.com");
 
-  function sessionCookie(expiresAt: number) {
+  function sessionCookie(expiresAt = Date.now() + 60_000, userId = ownerId) {
     const token = randomBytes(32).toString("base64url");
     const hash = createHash("sha256").update(token).digest("hex");
     database.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(hash, userId, expiresAt);
     return `tracker_session=${token}`;
   }
 
-  const server = createTaskServer(useSqliteDatabase(database), undefined, false, { heartbeatMs });
+  const server = createTaskServer(useSqliteDatabase(database), parseTask, false, { heartbeatMs });
   t.after(async () => {
     try {
       server.closeTaskSockets();
@@ -34,11 +39,38 @@ async function startSocketServer(t: TestContext, heartbeatMs?: number) {
   await listening;
   const address = server.address();
   assert.ok(address && typeof address === "object");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const socketUrl = `ws://127.0.0.1:${address.port}/ws`;
   return {
+    addUser,
     server,
     sessionCookie,
-    origin: `http://127.0.0.1:${address.port}`,
-    socketUrl: `ws://127.0.0.1:${address.port}/ws`,
+    origin,
+    socketUrl,
+    async connect(cookie: string) {
+      const socket = new WebSocket(socketUrl, { origin, headers: { Cookie: cookie } });
+      const messages: unknown[] = [];
+      socket.on("message", (data) => messages.push(JSON.parse(data.toString())));
+      await once(socket, "open");
+      return {
+        socket,
+        messages,
+        async readMessages() {
+          // Earlier frames arrive before the server's reply to this ping.
+          const pong = once(socket, "pong");
+          socket.ping();
+          await pong;
+          return messages.splice(0);
+        },
+      };
+    },
+    request(cookie: string, path: string, method: string, body?: object) {
+      return fetch(`${origin}${path}`, {
+        method,
+        headers: { Cookie: cookie, ...(body && { "Content-Type": "application/json" }) },
+        body: body && JSON.stringify(body),
+      });
+    },
   };
 }
 
@@ -89,4 +121,74 @@ test("heartbeat retains a responding socket and drops one that misses its pong",
   const aliveClosed = once(alive, "close");
   alive.close();
   await aliveClosed;
+});
+
+test("task writes reach both sockets for the owner and are private to that account", { timeout: 5000 }, async (t) => {
+  const { addUser, connect, request, sessionCookie } = await startSocketServer(t);
+  const owner = sessionCookie();
+  const other = sessionCookie(undefined, addUser("other@example.com"));
+  const [first, second, unrelated] = await Promise.all([connect(owner), connect(owner), connect(other)]);
+
+  const create = await request(owner, "/tasks", "POST", { title: "Original task" });
+  assert.equal(create.status, 201);
+  const created = await create.json();
+  const path = `/tasks/${created.id}`;
+  const put = await request(owner, path, "PUT", { title: "Replaced task" });
+  assert.equal(put.status, 200);
+  const replaced = await put.json();
+  const patch = await request(owner, path, "PATCH", { status: "done" });
+  assert.equal(patch.status, 200);
+  const updated = await patch.json();
+  assert.equal((await request(other, path, "DELETE")).status, 404);
+  assert.equal((await request(owner, path, "DELETE")).status, 204);
+
+  const expected = [
+    { type: "task_changed", action: "created", task: created },
+    { type: "task_changed", action: "updated", task: replaced },
+    { type: "task_changed", action: "updated", task: updated },
+    { type: "task_changed", action: "deleted", task: updated },
+  ];
+  assert.deepEqual(await first.readMessages(), expected);
+  assert.deepEqual(await second.readMessages(), expected);
+  assert.deepEqual(await unrelated.readMessages(), []);
+});
+
+test("a Smart Add batch publishes each saved task and a closed socket receives nothing further", { timeout: 5000 }, async (t) => {
+  const { connect, request, sessionCookie } = await startSocketServer(t, undefined, async () => ({
+    tasks: [{ title: "Buy milk", description: null }, { title: "Call the plumber", description: "Ask about the leak." }],
+  }));
+  const cookie = sessionCookie();
+  const [open, disconnected] = await Promise.all([connect(cookie), connect(cookie)]);
+  const closed = once(disconnected.socket, "close");
+  disconnected.socket.close();
+  await closed;
+
+  const suggestion = await request(cookie, "/tasks/parse?multiple=true", "POST", { text: "Buy milk and call the plumber" });
+  assert.equal(suggestion.status, 200);
+  const smartAddToken = suggestion.headers.get("Smart-Add-Token");
+  assert.ok(smartAddToken);
+  await suggestion.json();
+  assert.deepEqual(await open.readMessages(), []);
+
+  const create = await request(cookie, "/tasks", "POST", { smartAddToken });
+  assert.equal(create.status, 201);
+  const { tasks } = await create.json();
+  assert.equal(tasks.length, 2);
+  assert.deepEqual(await open.readMessages(), tasks.map((task: unknown) => ({ type: "task_changed", action: "created", task })));
+  assert.deepEqual(disconnected.messages, []);
+});
+
+test("logout closes the revoked session's socket while a different session for the same user stays open", { timeout: 5000 }, async (t) => {
+  const { connect, request, sessionCookie } = await startSocketServer(t);
+  const revoked = sessionCookie();
+  const active = sessionCookie();
+  const [oldTab, otherTab] = await Promise.all([connect(revoked), connect(active)]);
+  const kicked = once(oldTab.socket, "close");
+  assert.equal((await request(revoked, "/auth/logout", "POST")).status, 204);
+  assert.equal((await kicked)[0], 1008);
+
+  const create = await request(active, "/tasks", "POST", { title: "Still connected" });
+  assert.equal(create.status, 201);
+  assert.deepEqual(await otherTab.readMessages(), [{ type: "task_changed", action: "created", task: await create.json() }]);
+  assert.deepEqual(oldTab.messages, []);
 });

@@ -5,6 +5,8 @@ import type { SqlStatement, TaskDatabase } from "./database.ts";
 const cookieName = "tracker_session";
 const sessionAgeSeconds = 24 * 60 * 60;
 
+export type SessionIdentity = { userId: number; sessionHash: string; expiresAt: number };
+
 function hashSessionId(id: string) {
   return createHash("sha256").update(id).digest("hex");
 }
@@ -20,10 +22,10 @@ function readSessionHash(request: IncomingMessage) {
   }
 }
 
-export function createSessionStore(database: TaskDatabase, secureCookies: boolean) {
+export function createSessionStore(database: TaskDatabase, secureCookies: boolean, onRevoke: (sessionHash: string) => void) {
   const insertSession = "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)";
   const findSession = `
-    SELECT users.id, users.email, users.created_at
+    SELECT users.id, users.email, users.created_at, sessions.expires_at
     FROM sessions JOIN users ON users.id = sessions.user_id
     WHERE sessions.token_hash = $1 AND sessions.expires_at > $2
   `;
@@ -35,12 +37,24 @@ export function createSessionStore(database: TaskDatabase, secureCookies: boolea
     response.setHeader("Set-Cookie", `${cookieName}=${id}; ${cookieFlags}; Max-Age=${maxAge}`);
   }
 
+  async function lookup(request: IncomingMessage) {
+    const sessionHash = readSessionHash(request);
+    if (!sessionHash) return;
+    const [row] = await database.query(findSession, [sessionHash, Date.now()]);
+    if (row) return { row, sessionHash };
+  }
+
   return {
     async currentUser(request: IncomingMessage) {
-      const sessionHash = readSessionHash(request);
-      if (!sessionHash) return;
-      const [user] = await database.query(findSession, [sessionHash, Date.now()]);
+      const session = await lookup(request);
+      if (!session) return;
+      const { expires_at, ...user } = session.row;
       return user;
+    },
+    async socketSession(request: IncomingMessage): Promise<SessionIdentity | undefined> {
+      const session = await lookup(request);
+      if (!session || typeof session.row.id !== "number") return;
+      return { userId: session.row.id, sessionHash: session.sessionHash, expiresAt: Number(session.row.expires_at) };
     },
     async start(request: IncomingMessage, response: ServerResponse, userId: number) {
       const id = randomBytes(32).toString("base64url");
@@ -52,6 +66,7 @@ export function createSessionStore(database: TaskDatabase, secureCookies: boolea
       }
       statements.push({ sql: insertSession, values: [hashSessionId(id), userId, now + sessionAgeSeconds * 1000] });
       await database.transaction(statements);
+      if (previousSession) onRevoke(previousSession);
       setCookie(response, id, sessionAgeSeconds);
     },
     async end(request: IncomingMessage, response: ServerResponse) {
@@ -61,6 +76,7 @@ export function createSessionStore(database: TaskDatabase, secureCookies: boolea
       if (!deletedSession) {
         return false;
       }
+      onRevoke(sessionHash);
       setCookie(response, "", 0);
       return true;
     },

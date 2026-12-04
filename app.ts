@@ -5,7 +5,7 @@ import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } f
 import type { DatabaseRow, TaskDatabase } from "./database.ts";
 import { createSessionStore } from "./sessions.ts";
 import { createTaskListCache, type TaskListQuery } from "./task-list-cache.ts";
-import { attachTaskSockets } from "./task-sockets.ts";
+import { attachTaskSockets, type TaskChangeAction } from "./task-sockets.ts";
 import {
   createSmartAddDraftStore,
   omitRepeatedDescription,
@@ -58,9 +58,9 @@ function formatTask({ ai_generated, remind_at, ...task }: Record<string, unknown
   return ai_generated === 1 ? { ...task, source: "smart_add" } : task;
 }
 
-function sendTask(response: ServerResponse, task: Record<string, unknown> | undefined) {
+function sendTask(response: ServerResponse, task: DatabaseRow | undefined) {
   if (task) {
-    sendJson(response, 200, formatTask(task));
+    sendJson(response, 200, task);
   } else {
     sendJson(response, 404, taskNotFound);
   }
@@ -228,32 +228,33 @@ export function createTaskServer(
 ) {
   const accounts = createAccountStore(database);
   const loginRetryAfter = createLoginRateLimiter();
-  const sessions = createSessionStore(database, secureCookies);
+  const sessions = createSessionStore(database, secureCookies, (sessionHash) => taskSockets.closeSession(sessionHash));
   const drafts = createSmartAddDraftStore();
   const listCache = cacheEnabled ? createTaskListCache() : undefined;
+  const taskColumns = "id, title, description, status, created_at, ai_generated, remind_at";
   const listTasks = `
-    SELECT id, title, description, status, created_at, ai_generated, remind_at
+    SELECT ${taskColumns}
     FROM tasks
     WHERE user_id = $1 AND (status = $2 OR CAST($2 AS TEXT) IS NULL)
     ORDER BY id
     LIMIT $3 OFFSET $4
   `;
   const findTask = `
-    SELECT id, title, description, status, created_at, ai_generated, remind_at
+    SELECT ${taskColumns}
     FROM tasks
     WHERE id = CAST($1 AS BIGINT) AND user_id = $2
   `;
   const insertTask = `
     INSERT INTO tasks (user_id, title, description, status, ai_generated, remind_at)
     VALUES ($1, $2, $3, $4, $5, $6)
-    RETURNING id, title, description, status, created_at, ai_generated, remind_at
+    RETURNING ${taskColumns}
   `;
   const updateTask = `
     UPDATE tasks
     SET title = $1, description = $2, status = $3,
         remind_at = CASE WHEN $6 = 1 THEN $7 ELSE remind_at END
     WHERE id = CAST($4 AS BIGINT) AND user_id = $5
-    RETURNING id, title, description, status, created_at, ai_generated, remind_at
+    RETURNING ${taskColumns}
   `;
   const patchTask = `
     UPDATE tasks
@@ -262,9 +263,20 @@ export function createTaskServer(
         status = COALESCE($4, status),
         remind_at = CASE WHEN $7 = 1 THEN $8 ELSE remind_at END
     WHERE id = CAST($5 AS BIGINT) AND user_id = $6
-    RETURNING id, title, description, status, created_at, ai_generated, remind_at
+    RETURNING ${taskColumns}
   `;
-  const deleteTask = "DELETE FROM tasks WHERE id = CAST($1 AS BIGINT) AND user_id = $2 RETURNING id";
+  const deleteTask = `DELETE FROM tasks WHERE id = CAST($1 AS BIGINT) AND user_id = $2 RETURNING ${taskColumns}`;
+
+  function recordTaskChanges(userId: number, action: TaskChangeAction, tasks: DatabaseRow[]) {
+    listCache?.invalidate(userId);
+    for (const task of tasks) taskSockets.broadcast(userId, action, task);
+  }
+
+  function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined) {
+    const task = row && formatTask(row);
+    if (task) recordTaskChanges(userId, "updated", [task]);
+    sendTask(response, task);
+  }
 
   const server = createServer(async (request, response) => {
     try {
@@ -460,8 +472,9 @@ export function createTaskServer(
               sql: insertTask,
               values: [userId, task.title, task.description, "todo", 1, null],
             })));
-            listCache?.invalidate(userId);
-            return results.map(([task]) => formatCreatedTask(task));
+            const saved = results.map(([task]) => formatCreatedTask(task));
+            recordTaskChanges(userId, "created", saved);
+            return saved;
           });
           if (!tasks) {
             sendJson(response, 409, { error: "Smart Add suggestion is unavailable. Request a new suggestion." });
@@ -482,8 +495,8 @@ export function createTaskServer(
         }
 
         const [row] = await database.query(insertTask, [userId, input.title, input.description, input.status, 0, input.remindAt ?? null]);
-        listCache?.invalidate(userId);
         const task = formatCreatedTask(row);
+        recordTaskChanges(userId, "created", [task]);
         response.setHeader("Location", `/tasks/${task.id}`);
         sendJson(response, 201, task);
         return;
@@ -523,7 +536,7 @@ export function createTaskServer(
         case "HEAD":
         case "GET": {
           const [task] = await database.query(findTask, [id, userId]);
-          sendTask(response, task);
+          sendTask(response, task && formatTask(task));
           return;
         }
         case "PUT": {
@@ -537,8 +550,7 @@ export function createTaskServer(
               input.title, input.description, input.status, id, userId,
               input.remindAt === undefined ? 0 : 1, input.remindAt ?? null,
             ]);
-            if (task) listCache?.invalidate(userId);
-            sendTask(response, task);
+            sendUpdatedTask(response, userId, task);
           }
           return;
         }
@@ -567,8 +579,7 @@ export function createTaskServer(
             remindAt === undefined ? 0 : 1,
             remindAt ?? null,
           ]);
-          if (task) listCache?.invalidate(userId);
-          sendTask(response, task);
+          sendUpdatedTask(response, userId, task);
           return;
         }
         case "DELETE": {
@@ -577,7 +588,7 @@ export function createTaskServer(
             sendJson(response, 404, taskNotFound);
             return;
           }
-          listCache?.invalidate(userId);
+          recordTaskChanges(userId, "deleted", [formatTask(deleted)]);
           response.statusCode = 204;
           response.end();
           return;
@@ -593,9 +604,6 @@ export function createTaskServer(
     }
   });
 
-  const closeTaskSockets = attachTaskSockets(server, async (request) => {
-    const user = await sessions.currentUser(request);
-    return typeof user?.id === "number" ? user.id : undefined;
-  }, secureCookies, heartbeatMs);
-  return Object.assign(server, { closeTaskSockets });
+  const taskSockets = attachTaskSockets(server, sessions.socketSession, secureCookies, heartbeatMs);
+  return Object.assign(server, { closeTaskSockets: taskSockets.closeTaskSockets });
 }
