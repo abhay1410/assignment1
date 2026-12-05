@@ -231,6 +231,8 @@ function connectTaskSocket() {
     lastSequence = sequence;
     listRequest?.changes.push(change);
     applyTaskChange(change);
+    // Tasks changed, so open search results may be out of date: search again after a pause.
+    if (searchInput.value.trim()) scheduleSearch();
     refreshStaleTaskList();
   });
   socket.addEventListener("close", ({ code }) => {
@@ -389,6 +391,105 @@ list.addEventListener("click", async (event) => {
       (button.isConnected && !button.disabled ? button : tasksHeading).focus();
     }
   }
+});
+
+// ---- Semantic search -------------------------------------------------------
+// Typing waits for a short pause before asking the server ("debouncing"), so
+// "fix the sink" sends one request instead of one per letter.
+const searchForm = document.querySelector("#search-form");
+const searchInput = document.querySelector("#search-text");
+const searchStatus = document.querySelector("#search-status");
+const searchError = document.querySelector("#search-error");
+const searchResults = document.querySelector("#search-results");
+const searchResultTemplate = document.querySelector("#search-result-template");
+const searchDelayMs = 300;
+const indexingRetryMs = 2000;
+let searchTimer;
+let searchController;
+let indexingRetries = 0;
+
+function renderSearchResult(result) {
+  const item = searchResultTemplate.content.firstElementChild.cloneNode(true);
+  item.dataset.status = result.status;
+  item.querySelector(".status-label").textContent = statusLabels[result.status];
+  item.querySelector(".task-title").textContent = result.title;
+  const description = item.querySelector(".task-description");
+  description.textContent = result.description ?? "";
+  description.hidden = !description.textContent;
+  // The score is cosine similarity: higher means closer in meaning. It is not a percentage.
+  item.querySelector(".match-score").textContent = result.score.toFixed(2);
+  item.querySelector(".match-score").title = "Similarity score (cosine). Higher means a closer meaning.";
+  item.querySelector(".match-bar span").style.width = `${Math.max(0, Math.min(1, result.score)) * 100}%`;
+  return item;
+}
+
+function clearSearch() {
+  clearTimeout(searchTimer);
+  searchController?.abort();
+  searchResults.replaceChildren();
+  searchResults.hidden = true;
+  showMessage(searchStatus);
+  showMessage(searchError);
+}
+
+async function runSearch() {
+  clearTimeout(searchTimer);
+  const query = searchInput.value.trim();
+  if (!query) {
+    clearSearch();
+    return;
+  }
+
+  searchController?.abort(); // an older, slower answer must not replace a newer one
+  const controller = new AbortController();
+  searchController = controller;
+  showMessage(searchError);
+  showMessage(searchStatus, "Searching…");
+  try {
+    const { results, not_embedded: waiting } = await requestApi(
+      `/tasks/search?${new URLSearchParams({ q: query })}`,
+      { signal: controller.signal },
+    );
+    if (controller.signal.aborted) return;
+
+    searchResults.replaceChildren(...results.map(renderSearchResult));
+    searchResults.hidden = results.length === 0;
+    const found = results.length === 0
+      ? "No indexed tasks to compare with yet."
+      : `${results.length} closest ${results.length === 1 ? "task" : "tasks"}, best match first.`;
+    const pending = waiting === 0 ? "" : ` ${waiting} ${waiting === 1 ? "task is" : "tasks are"} still being indexed and not included yet.`;
+    showMessage(searchStatus, found + pending);
+
+    // Tasks that are still being indexed usually finish within seconds: check back a few times.
+    if (waiting > 0 && indexingRetries < 5) {
+      indexingRetries++;
+      searchTimer = setTimeout(runSearch, indexingRetryMs);
+    }
+  } catch (error) {
+    if (controller.signal.aborted || redirectingToLogin) return;
+    searchResults.replaceChildren();
+    searchResults.hidden = true;
+    showMessage(searchStatus);
+    // For a 503 the server explains that only search is down; the task list keeps working.
+    showMessage(searchError, error.message);
+  }
+}
+
+function scheduleSearch() {
+  clearTimeout(searchTimer);
+  indexingRetries = 0;
+  if (!searchInput.value.trim()) {
+    clearSearch();
+    return;
+  }
+  searchTimer = setTimeout(runSearch, searchDelayMs);
+}
+
+searchInput.addEventListener("input", scheduleSearch);
+searchForm.addEventListener("submit", (event) => {
+  event.preventDefault(); // Enter searches right away instead of reloading the page
+  indexingRetries = 0;
+  runSearch();
 });
 
 signOutButton.addEventListener("click", async () => {
