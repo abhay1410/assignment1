@@ -10,6 +10,8 @@ const maxAttempts = 5;
 const retryBaseMs = 5_000;
 /** When the model itself is down, wait this long and try again without using up an attempt. */
 const modelRetryMs = 30_000;
+/** A dead embedding job gets a fresh set of attempts after this long, so no task stays unsearchable forever. */
+export const deadJobRetryMs = 15 * 60_000;
 const currentClaim = "id = $1 AND claim_token = $2 AND status = 'running'";
 
 /**
@@ -63,6 +65,29 @@ export function createEmbeddingQueue(database: TaskDatabase, now = Date.now) {
         `UPDATE jobs SET status = 'done', claim_token = NULL, claimed_until = NULL WHERE ${currentClaim}`,
         [claim.id, claim.token],
       );
+    },
+
+    /**
+     * The reaper. A job that failed 5 times is 'dead', and its task would never become searchable.
+     * After `deadJobRetryMs` it goes back to 'pending' with a fresh set of attempts, unless the task
+     * already has a vector or a newer job. Returns how many jobs were revived.
+     */
+    async reviveDead() {
+      const timestamp = now();
+      const rows = await database.query(
+        `UPDATE jobs SET status = 'pending', attempts = 0, run_at = $1
+          WHERE type = 'embed_task' AND status = 'dead' AND run_at <= $2
+            AND id = (SELECT MAX(id) FROM jobs AS dead WHERE dead.task_id = jobs.task_id
+                        AND dead.type = 'embed_task' AND dead.status = 'dead')
+            AND NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id = jobs.task_id AND tasks.embedding IS NOT NULL)
+            AND NOT EXISTS (
+              SELECT 1 FROM jobs AS newer WHERE newer.task_id = jobs.task_id AND newer.type = 'embed_task'
+                AND newer.status IN ('pending', 'running', 'failed')
+            )
+          RETURNING id`,
+        [new Date(timestamp).toISOString(), new Date(timestamp - deadJobRetryMs).toISOString()],
+      );
+      return rows.length;
     },
 
     async fail(claim: EmbeddingClaim, error: unknown) {

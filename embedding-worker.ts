@@ -29,8 +29,21 @@ export async function processNextEmbedding(queue: EmbeddingQueue, embedder: Embe
   return true;
 }
 
+const reapEveryMs = 60_000;
+
 export async function runEmbeddingWorker(queue: EmbeddingQueue, embedder: Embedder, signal: AbortSignal, log: WorkerLog = console) {
+  let lastReap = -Infinity;
   while (!signal.aborted) {
+    // About once a minute, give long-dead jobs another chance (see reviveDead).
+    if (performance.now() - lastReap >= reapEveryMs) {
+      lastReap = performance.now();
+      try {
+        const revived = await queue.reviveDead();
+        if (revived > 0) log.info(`Retrying ${revived} embedding ${revived === 1 ? "job" : "jobs"} that had failed.`);
+      } catch (error) {
+        log.error("Could not retry failed embedding jobs.", error);
+      }
+    }
     try {
       if (await processNextEmbedding(queue, embedder, log)) continue;
     } catch (error) {

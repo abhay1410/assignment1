@@ -47,7 +47,7 @@ async function startSearchServer(t: TestContext, embedder?: Embedder) {
     while (await processNextEmbedding(queue, createFakeEmbedder(), quietLog));
   }
 
-  return { baseUrl, signIn, runWorker, alice: signIn("alice@example.com"), bob: signIn("bob@example.com") };
+  return { baseUrl, sqlite, signIn, runWorker, alice: signIn("alice@example.com"), bob: signIn("bob@example.com") };
 }
 
 test("'fix the sink' finds 'Call the plumber' first, with scores from best to worst", async (t) => {
@@ -90,6 +90,19 @@ test("Tasks the worker has not embedded yet are left out and counted", async (t)
   const body = await (await alice.get("/tasks/search?q=fix the sink")).json();
   assert.deepEqual(body.results.map((task: { title: string }) => task.title), ["Buy milk"]);
   assert.equal(body.not_embedded, 1);
+});
+
+test("A task whose embedding job died is reported as index_failed, not as indexing", async (t) => {
+  const { alice, runWorker, sqlite } = await startSearchServer(t, createFakeEmbedder());
+  await alice.addTask("Buy milk");
+  await runWorker();
+  const broken = await alice.addTask("Call the plumber");
+  sqlite.prepare("UPDATE jobs SET status = 'dead', attempts = 5 WHERE task_id = ?").run(broken.id);
+
+  const body = await (await alice.get("/tasks/search?q=fix the sink")).json();
+  assert.deepEqual(body.results.map((task: { title: string }) => task.title), ["Buy milk"]);
+  assert.equal(body.not_embedded, 1);
+  assert.equal(body.index_failed, 1);
 });
 
 test("limit caps how many results come back", async (t) => {
