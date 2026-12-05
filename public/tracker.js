@@ -446,7 +446,7 @@ async function runSearch() {
   showMessage(searchError);
   showMessage(searchStatus, "Searching…");
   try {
-    const { results, not_embedded: waiting } = await requestApi(
+    const { results, not_embedded: waiting, index_failed: failed = 0 } = await requestApi(
       `/tasks/search?${new URLSearchParams({ q: query })}`,
       { signal: controller.signal },
     );
@@ -457,11 +457,13 @@ async function runSearch() {
     const found = results.length === 0
       ? "No indexed tasks to compare with yet."
       : `${results.length} closest ${results.length === 1 ? "task" : "tasks"}, best match first.`;
-    const pending = waiting === 0 ? "" : ` ${waiting} ${waiting === 1 ? "task is" : "tasks are"} still being indexed and not included yet.`;
-    showMessage(searchStatus, found + pending);
+    const indexing = waiting - failed;
+    const pending = indexing <= 0 ? "" : ` ${indexing} ${indexing === 1 ? "task is" : "tasks are"} still being indexed and not included yet.`;
+    const broken = failed === 0 ? "" : ` ${failed} ${failed === 1 ? "task" : "tasks"} could not be indexed, so ${failed === 1 ? "it is" : "they are"} missing from search. The server retries every 15 minutes.`;
+    showMessage(searchStatus, found + pending + broken);
 
     // Tasks that are still being indexed usually finish within seconds: check back a few times.
-    if (waiting > 0 && indexingRetries < 5) {
+    if (indexing > 0 && indexingRetries < 5) {
       indexingRetries++;
       searchTimer = setTimeout(runSearch, indexingRetryMs);
     }

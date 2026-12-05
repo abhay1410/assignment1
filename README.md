@@ -275,7 +275,7 @@ curl.exe --cookie $cookies "$api/tasks/search?q=fix%20the%20sink&limit=5"
 ```
 
 ```json
-{ "query": "fix the sink", "not_embedded": 0,
+{ "query": "fix the sink", "not_embedded": 0, "index_failed": 0,
   "results": [{ "id": 1, "title": "Call the plumber", "description": null, "status": "todo", "score": 0.5 }] }
 ```
 
@@ -293,15 +293,17 @@ Cosine similarity measures the angle between two vectors and ignores their lengt
 
 1. **Saving a task never runs the model.** A database trigger adds an `embed_task` job to the Day 7 `jobs` table whenever a task is created or its title or description changes. A status-only change adds nothing. The same write clears the old vector, because it describes the old text.
 2. **The worker embeds it.** `npm run worker` claims `embed_task` jobs, computes the vector locally with [`@xenova/transformers`](https://github.com/xenova/transformers.js), and stores it. If the text changed while the model was running, the stale vector is discarded and the newer job runs. Other errors retry with the same backoff as reminders.
-3. **Search embeds only the query.** It loads the user's stored vectors, scores each one, and sorts them.
+3. **Search embeds only the query, then ranks.** On PostgreSQL the database ranks with pgvector's cosine-distance operator, `ORDER BY embedding <=> $query LIMIT n`, and returns only the top rows. SQLite has no vector type, so the app loads the user's vectors and scores them in JavaScript.
 
 Vectors are stored as JSON text in SQLite and as a `vector(384)` column with [pgvector](https://github.com/pgvector/pgvector) in PostgreSQL (Neon supports the extension). Tasks from before Day 9 get a job when the app starts.
 
-The model, about 23 MB, downloads on first use to `MODEL_CACHE_DIR`, outside the repository. Each process then keeps it in memory. In Docker, the first search took about 3.4 seconds while the model loaded; later searches take a few milliseconds. With the API and worker both running and the model loaded in each, the container used about 350 MB of memory.
+The model, about 23 MB, downloads on first use to `MODEL_CACHE_DIR`, outside the repository. Each process then keeps it in memory. In Docker, the first search took about 3.4 seconds while the model loaded; later searches take a few milliseconds. With the API and worker both running and the model loaded in each, the container used about 350 MB of memory. The API needs the model to embed search text, and the worker needs it to embed tasks, so each process holds its own copy. That leaves little headroom on Render's 512 MB Free plan. Alternatives: let only the worker hold the model and have the API ask it for query vectors over HTTP or a job; call a hosted embeddings API instead of a local model; or move to a larger instance.
 
 ### Tasks not in results yet
 
 A task has no vector until the worker processes it, usually within a second or two of saving. Until then it is **left out of search results**. The response's `not_embedded` count says how many of your tasks are waiting. The page shows "N tasks are still being indexed" and checks again a few times. If the worker is not running, new tasks stay out of search until it starts.
+
+A job that fails 5 times for a reason other than the model being down is marked `dead`. Its task is still left out, so it is reported separately: `index_failed` counts tasks whose embedding job died, and the page says "N tasks could not be indexed". The worker runs a reaper about once a minute. It gives each dead `embed_task` job a fresh set of 5 attempts once it has been dead for 15 minutes, unless the task already has a vector or a newer job. It keeps `last_error` for inspection. A task is therefore never permanently unsearchable. A task that keeps failing costs at most 5 attempts every 15 minutes.
 
 ### If the model cannot load
 
@@ -309,24 +311,24 @@ Search answers `503` with `Retry-After: 30` and a clear message. Everything else
 
 ### Scaling: brute force is O(n)
 
-Each search compares the query with **every** embedded task the user has, so the work grows linearly with n, the number of tasks. Measured with `npm run benchmark:search` (Node.js 24 on Windows, in-memory SQLite, model call excluded, median of 7):
+Each search compares the query with **every** embedded task the user has, so the work grows linearly with n, the number of tasks. Measured with `npm run benchmark:search`: Node.js 24 on Windows, model call excluded, median of 7. The PostgreSQL column used pgvector 0.8 on PostgreSQL 17 in local Docker, with `BENCHMARK_DATABASE_URL` set.
 
-| Tasks per user | Search time |
-| ---: | ---: |
-| 100 | 1.7 ms |
-| 1,000 | 16.7 ms |
-| 10,000 | 177 ms |
-| 50,000 | 926 ms |
+| Tasks per user | SQLite (rank in JS) | PostgreSQL (rank with `<=>`, no index) |
+| ---: | ---: | ---: |
+| 100 | 1.8 ms | 1.6 ms |
+| 1,000 | 17.6 ms | 2.0 ms |
+| 10,000 | 178 ms | 5.5 ms |
+| 50,000 | 957 ms | 39 ms |
 
-That is about 18 µs per task, mostly spent reading and parsing the JSON vectors rather than doing the math. A personal tracker rarely passes a few thousand tasks, so brute force is simple and exact here. It starts to hurt around tens of thousands of vectors per search: past about 100 ms the box feels sluggish, every search reads every vector from the database, and many users searching at once multiply that work. Searching across all users' tasks, with millions of vectors, would make it impossible.
+Both are still O(n) exact scans. SQLite takes about 18 µs per task, mostly spent reading and parsing the JSON vectors into JavaScript rather than doing the math. PostgreSQL compares the vectors in compiled code next to the data and returns only `limit` rows, so the same scan is about 25 times faster at 50,000 tasks. A personal tracker rarely passes a few thousand tasks, so brute force is simple and exact here. It starts to hurt around tens of thousands of vectors per search: past about 100 ms the box feels sluggish, every search reads every vector from the database, and many users searching at once multiply that work. Searching across all users' tasks, with millions of vectors, would make it impossible.
 
 The fix is an **approximate nearest-neighbour (ANN) index**, which pgvector provides inside PostgreSQL. It checks a small, well-chosen part of the data instead of everything, and gives up a little accuracy (recall) for a large gain in speed:
 
 - **HNSW** (`CREATE INDEX ON tasks USING hnsw (embedding vector_cosine_ops)`) builds a layered graph that links each vector to its near neighbours. A search starts at the top layer and greedily walks closer to the query, so it touches roughly log(n) vectors. It gives the best speed and recall trade-off and works on an empty table, but it builds more slowly and uses more memory. `hnsw.ef_search` trades speed for recall.
 - **IVFFlat** (`USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100)`) groups vectors into `lists` clusters around centroids. A search scans only the `ivfflat.probes` clusters closest to the query. It builds faster and uses less memory, but it should be built after the data is loaded, because the clusters come from the existing rows, and its recall is usually lower than HNSW's at the same speed.
 
-The query then uses the `<=>` cosine-distance operator in SQL (`ORDER BY embedding <=> $1 LIMIT 10`), so only the top results leave the database. With a per-user filter, the index can return fewer than `limit` rows for small users, which pgvector's iterative index scans address. [pgvector indexing](https://github.com/pgvector/pgvector#indexing)
+The search query already uses the `<=>` operator with `ORDER BY ... LIMIT`, which is the shape these indexes speed up, so adding one needs no code change. This app has no index yet: a few thousand tasks per user scan in milliseconds. With a per-user filter, the index can return fewer than `limit` rows for small users, which pgvector's iterative index scans address. [pgvector indexing](https://github.com/pgvector/pgvector#indexing)
 
 ## Run the tests
 
-Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart.
+Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.
