@@ -14,7 +14,7 @@ test("Five delivery failures record the backoff schedule and leave the job dead"
   database.prepare("INSERT INTO tasks(user_id, title, remind_at) VALUES (1, 'Retry this', ?)").run(dueAt);
   database.exec(`CREATE TEMP TRIGGER fail_notification BEFORE INSERT ON notifications
     BEGIN SELECT RAISE(ABORT, 'Simulated notification failure'); END`);
-  const row = database.prepare("SELECT status, attempts, run_at, last_error, claim_token, claimed_until FROM jobs");
+  const row = database.prepare("SELECT status, attempts, run_at, last_error, claim_token, claimed_until FROM jobs WHERE type = 'task_reminder'");
   let now = Date.parse(dueAt);
   const queue = createReminderQueue(useSqliteDatabase(database), () => now);
 
@@ -60,7 +60,7 @@ test("Stopping the worker finishes its in-flight job and leaves the next job pen
       return queue.deliver(claim);
     },
   }, shutdown.signal, quietLog);
-  const status = database.prepare("SELECT status FROM jobs ORDER BY id");
+  const status = database.prepare("SELECT status FROM jobs WHERE type = 'task_reminder' ORDER BY id");
 
   try {
     await enteredDelivery.promise;

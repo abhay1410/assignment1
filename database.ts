@@ -1,4 +1,5 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { embeddingJobIndex, sqliteEmbeddingBackfill, sqliteEmbeddingTriggers } from "./embedding-schema.ts";
 import { reminderDeliverySchema, reminderJobSchema, sqliteReminderTriggers } from "./reminder-schema.ts";
 
 export type SqlValue = string | number | null;
@@ -105,6 +106,13 @@ export function openTaskDatabase(path: string | URL) {
       if (!columns.some((column) => column.name === "remind_at")) {
         database.exec("ALTER TABLE tasks ADD COLUMN remind_at TEXT");
       }
+      // Semantic search: the task's vector as a JSON array of 384 numbers. NULL means "not embedded yet".
+      if (!columns.some((column) => column.name === "embedding")) {
+        database.exec("ALTER TABLE tasks ADD COLUMN embedding TEXT");
+      }
+      if (!columns.some((column) => column.name === "embedded_at")) {
+        database.exec("ALTER TABLE tasks ADD COLUMN embedded_at TEXT");
+      }
       for (const sql of reminderJobSchema("INTEGER PRIMARY KEY AUTOINCREMENT")) database.exec(sql);
       const jobColumns = database.prepare("PRAGMA table_info(jobs)").all();
       for (const name of ["claim_token", "claimed_until"]) {
@@ -112,6 +120,9 @@ export function openTaskDatabase(path: string | URL) {
       }
       for (const sql of reminderDeliverySchema) database.exec(sql);
       database.exec(sqliteReminderTriggers);
+      database.exec(embeddingJobIndex);
+      database.exec(sqliteEmbeddingTriggers);
+      database.exec(sqliteEmbeddingBackfill);
     });
     return database;
   } catch (error) {

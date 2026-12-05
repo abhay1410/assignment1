@@ -657,7 +657,9 @@ test("Successful task writes invalidate the owner's cached lists immediately", a
 
 test("Saving a task reminder enqueues, reschedules, or cancels its job", async (t) => {
   const { database, tasksUrl, userId, request, send } = await startTaskTestServer(t);
-  const jobs = () => database.prepare("SELECT id, type, payload, run_at, status, attempts, last_error FROM jobs ORDER BY id").all();
+  const jobs = () => database.prepare(
+    "SELECT id, type, payload, run_at, status, attempts, last_error FROM jobs WHERE type = 'task_reminder' ORDER BY id",
+  ).all();
 
   for (const remind_at of ["2030-01-02", "2030-02-30T09:00:00Z", "2030-01-02T09:00:00", 123]) {
     const invalid = await send(tasksUrl, "POST", { title: "Invalid time", remind_at });
@@ -716,6 +718,50 @@ test("Saving a task reminder enqueues, reschedules, or cancels its job", async (
   assert.deepEqual(jobs(), []);
 });
 
+test("Creating a task or changing its text queues one embed_task job; other edits do not", async (t) => {
+  const { database, tasksUrl, userId, send } = await startTaskTestServer(t);
+  const embedJobs = () => database.prepare(
+    "SELECT id, task_id, payload, status FROM jobs WHERE type = 'embed_task' ORDER BY id",
+  ).all().map((job) => ({ ...job }));
+
+  const created = await send(tasksUrl, "POST", { title: "Call the plumber" });
+  assert.equal(created.status, 201);
+  const task = await created.json();
+  const [first] = embedJobs();
+  assert.deepEqual(first, {
+    id: first.id, task_id: task.id, payload: JSON.stringify({ task_id: task.id, user_id: userId }), status: "pending",
+  });
+
+  // The request only queued work; nothing was embedded yet.
+  assert.equal(database.prepare("SELECT embedding FROM tasks WHERE id = ?").get(task.id)?.embedding, null);
+
+  const taskUrl = `${tasksUrl}/${task.id}`;
+  for (const body of [{ status: "done" }, { title: "Call the plumber" }]) {
+    const unchanged = await send(taskUrl, "PATCH", body);
+    assert.equal(unchanged.status, 200);
+    await unchanged.body?.cancel();
+  }
+  assert.deepEqual(embedJobs(), [first], "Same text, so no new job");
+
+  // Pretend the worker already embedded it, then change the description.
+  database.prepare("UPDATE jobs SET status = 'done' WHERE id = ?").run(first.id);
+  database.prepare("UPDATE tasks SET embedding = '[1]', embedded_at = 'then' WHERE id = ?").run(task.id);
+  const edited = await send(taskUrl, "PATCH", { description: "The kitchen sink is leaking" });
+  assert.equal(edited.status, 200);
+  await edited.body?.cancel();
+  assert.deepEqual(embedJobs().map((job) => job.status), ["done", "pending"]);
+  assert.deepEqual({ ...database.prepare("SELECT embedding, embedded_at FROM tasks WHERE id = ?").get(task.id) },
+    { embedding: null, embedded_at: null }, "The out-of-date vector is cleared");
+
+  // Several quick edits still leave just one waiting job.
+  for (const title of ["Call a plumber", "Call the plumber today"]) {
+    const replaced = await send(taskUrl, "PUT", { title, status: "todo" });
+    assert.equal(replaced.status, 200);
+    await replaced.body?.cancel();
+  }
+  assert.deepEqual(embedJobs().map((job) => job.status), ["done", "pending"]);
+});
+
 test("Workers claim only due jobs, recover an abandoned claim, and deliver one private notification", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "task-tracker-worker-"));
   const path = join(directory, "tasks.sqlite");
@@ -758,7 +804,7 @@ test("Workers claim only due jobs, recover an abandoned claim, and deliver one p
   await secondWorker.complete(recovered);
   assert.equal(status(), "done");
   assert.equal(database.prepare("SELECT COUNT(*) AS count FROM deliveries").get()?.count, 1);
-  assert.equal(database.prepare("SELECT status FROM jobs WHERE task_id = ?").get(futureTask.id)?.status, "pending");
+  assert.equal(database.prepare("SELECT status FROM jobs WHERE task_id = ? AND type = 'task_reminder'").get(futureTask.id)?.status, "pending");
 
   const url = new URL("/notifications", tasksUrl);
   const owner = await request(url);

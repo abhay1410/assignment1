@@ -1,5 +1,7 @@
 import { Pool } from "pg";
 import type { TaskDatabase } from "./database.ts";
+import { postgresEmbeddingSchema } from "./embedding-schema.ts";
+import { embeddingDimensions } from "./embeddings.ts";
 import { postgresReminderTriggers, reminderDeliverySchema, reminderJobSchema } from "./reminder-schema.ts";
 
 const schema = [
@@ -26,11 +28,16 @@ const schema = [
   )`,
   "CREATE INDEX IF NOT EXISTS tasks_by_owner ON tasks (user_id, id)",
   "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS remind_at TEXT",
+  // Semantic search: pgvector stores the task's 384 numbers in a real vector column. NULL means "not embedded yet".
+  "CREATE EXTENSION IF NOT EXISTS vector",
+  `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS embedding vector(${embeddingDimensions})`,
+  "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS embedded_at TIMESTAMPTZ",
   ...reminderJobSchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
   "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS claim_token TEXT",
   "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS claimed_until TEXT",
   ...reminderDeliverySchema,
   ...postgresReminderTriggers,
+  ...postgresEmbeddingSchema,
 ];
 
 export async function openPostgresDatabase(connectionString: string): Promise<TaskDatabase> {

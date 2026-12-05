@@ -65,6 +65,18 @@
               <button type="button" data-status="done" aria-pressed="false">Done</button>
             </div>
           </header>
+          <form id="search-form" class="search" role="search" aria-labelledby="search-label" novalidate>
+            <label id="search-label" for="search-text">Search by meaning</label>
+            <input id="search-text" name="q" type="search" maxlength="500" autocomplete="off"
+              placeholder="e.g. “fix the sink” finds “Call the plumber”" aria-describedby="search-note">
+            <p id="search-note" class="search-note">
+              Finds tasks with a similar meaning, even without matching words. New or edited tasks
+              show up here a few seconds after saving, once they are indexed.
+            </p>
+            <p id="search-status" class="search-status" role="status" hidden></p>
+            <p id="search-error" class="error" role="alert" hidden></p>
+            <ol id="search-results" class="search-results" aria-label="Search results" hidden></ol>
+          </form>
           <div class="task-results">
             <p id="loading" class="loading" role="status" hidden>Loading tasks…</p>
             <p id="action-error" class="error" role="alert" hidden></p>
@@ -92,6 +104,20 @@
         <div class="task-actions">
           <button class="complete-button text-button" type="button" data-action="complete">Mark done</button>
           <button class="delete-button text-button" type="button" data-action="delete">Delete</button>
+        </div>
+      </li>
+    </template>
+
+    <template id="search-result-template">
+      <li class="search-result">
+        <div class="task-content">
+          <span class="status-label"></span>
+          <h3 class="task-title"></h3>
+          <p class="task-description"></p>
+        </div>
+        <div class="match">
+          <span class="match-score"></span>
+          <span class="match-bar" aria-hidden="true"><span></span></span>
         </div>
       </li>
     </template>
