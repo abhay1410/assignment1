@@ -32,7 +32,7 @@ docker build -t task-tracker .
 docker run --rm --publish 127.0.0.1:8000:8000 task-tracker
 ```
 
-The image uses Node.js 24 on Alpine Linux and runs as the unprivileged `node` user. Copying the package files before `npm ci` lets Docker reuse the dependency layer when only application code changes. `.dockerignore` keeps local dependencies, `.env` files, and SQLite databases out of the build.
+The image uses Node.js 24 on Debian slim and runs as the unprivileged `node` user. It uses Debian rather than Alpine because the semantic search model runs on onnxruntime, whose Linux build needs glibc. On Alpine the model fails to load (`ld-linux-x86-64.so.2` is missing), so search would answer `503`. Copying the package files before `npm ci` lets Docker reuse the dependency layer when only application code changes. `.dockerignore` keeps local dependencies, `.env` files, and SQLite databases out of the build.
 
 | Variable | Purpose |
 | --- | --- |
@@ -43,6 +43,7 @@ The image uses Node.js 24 on Alpine Linux and runs as the unprivileged `node` us
 | `TASKS_CACHE` | Set to `0` to disable the task list cache. The cache is on by default. |
 | `COOKIE_SECURE` | Set to `1` for HTTPS deployments so browsers only send the session cookie over a secure connection. |
 | `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
+| `MODEL_CACHE_DIR` | Folder for the downloaded search model. Defaults to `~/.cache/task-tracker-models`, outside the repository. |
 
 `GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
 
@@ -134,6 +135,7 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | `POST` | `/tasks` | Create a task. Returns `201` with the new task and its address in `Location`. |
 | `POST` | `/tasks/parse` | Send `{text}` and get a suggested `{title, description}`. Add `?multiple=true` to get `{tasks: [...]}`. |
 | `GET` | `/notifications` | List the signed-in user's notifications. |
+| `GET` | `/tasks/search?q=` | Rank the signed-in user's tasks by meaning. Returns `200` with scores, or `503` if the model is unavailable. |
 | `GET` | `/tasks` | List tasks in ID order. Returns `200` with an array. |
 | `GET` | `/tasks/{id}` | Read one task. Returns `200` with the task. |
 | `PUT` | `/tasks/{id}` | Replace the task's editable fields. Returns `200` with the updated task. |
@@ -264,6 +266,67 @@ SQLite and PostgreSQL both produced these counts. All 50 responses showed `MISS`
 
 Caching pays when many requests reuse the same result and fetching it costs meaningful time or database capacity. Frequent writes clear the cached lists, and mostly unique requests yield few hits. In this tracker, caching saved 0.70 ms at p95 in the local PostgreSQL timing run and removed 49 task-list queries in the cold burst. Check hit rate, database query volume, and p95 under real traffic to judge whether a cache is worth maintaining.
 
+## Semantic search
+
+Type in **Search by meaning** above the task list. "fix the sink" finds "Call the plumber" even though they share no words. Each result shows a similarity score. The status filters still work as before.
+
+```powershell
+curl.exe --cookie $cookies "$api/tasks/search?q=fix%20the%20sink&limit=5"
+```
+
+```json
+{ "query": "fix the sink", "not_embedded": 0,
+  "results": [{ "id": 1, "title": "Call the plumber", "description": null, "status": "todo", "score": 0.5 }] }
+```
+
+`q` is required, up to 500 characters. `limit` is optional, from 1 to 50, and defaults to 10. Results include only the signed-in user's tasks, best match first.
+
+### What an embedding is
+
+An embedding is a list of numbers that stands for the meaning of a piece of text. The model, [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2), read a very large amount of text and learned to place sentences as points in a 384-dimensional space. Sentences used in similar situations land close together. "fix the sink" and "Call the plumber" both appear in conversations about household plumbing problems, so their vectors point in nearly the same direction, while "Buy milk" points elsewhere. The app embeds a task's title plus its description, and compares that vector with the vector of your search text.
+
+### Why cosine similarity
+
+Cosine similarity measures the angle between two vectors and ignores their length. 1 means the same direction, 0 means unrelated, and negative means opposite. For text, the direction carries the meaning, while the length mostly reflects things like sentence length. The model's vectors are normalized to length 1, so the cosine is just the dot product: 384 multiplications and additions per task. The scores are for ranking, not percentages. With this model, about 0.5 is already a strong match.
+
+### How it runs
+
+1. **Saving a task never runs the model.** A database trigger adds an `embed_task` job to the Day 7 `jobs` table whenever a task is created or its title or description changes. A status-only change adds nothing. The same write clears the old vector, because it describes the old text.
+2. **The worker embeds it.** `npm run worker` claims `embed_task` jobs, computes the vector locally with [`@xenova/transformers`](https://github.com/xenova/transformers.js), and stores it. If the text changed while the model was running, the stale vector is discarded and the newer job runs. Other errors retry with the same backoff as reminders.
+3. **Search embeds only the query.** It loads the user's stored vectors, scores each one, and sorts them.
+
+Vectors are stored as JSON text in SQLite and as a `vector(384)` column with [pgvector](https://github.com/pgvector/pgvector) in PostgreSQL (Neon supports the extension). Tasks from before Day 9 get a job when the app starts.
+
+The model, about 23 MB, downloads on first use to `MODEL_CACHE_DIR`, outside the repository. Each process then keeps it in memory. In Docker, the first search took about 3.4 seconds while the model loaded; later searches take a few milliseconds. With the API and worker both running and the model loaded in each, the container used about 350 MB of memory.
+
+### Tasks not in results yet
+
+A task has no vector until the worker processes it, usually within a second or two of saving. Until then it is **left out of search results**. The response's `not_embedded` count says how many of your tasks are waiting. The page shows "N tasks are still being indexed" and checks again a few times. If the worker is not running, new tasks stay out of search until it starts.
+
+### If the model cannot load
+
+Search answers `503` with `Retry-After: 30` and a clear message. Everything else keeps working: signing in, adding tasks, and the task list. The model library is imported only when first needed, so a broken install cannot stop the server from starting. After a failed load, the app waits 30 seconds before trying again, so each search does not wait on a model that is known to be broken. In the worker, a job that hits a model failure waits 30 seconds and keeps its 5 attempts. This was checked on an Alpine image, where the model cannot load: tasks saved and listed normally, and search answered `503` in 29 ms.
+
+### Scaling: brute force is O(n)
+
+Each search compares the query with **every** embedded task the user has, so the work grows linearly with n, the number of tasks. Measured with `npm run benchmark:search` (Node.js 24 on Windows, in-memory SQLite, model call excluded, median of 7):
+
+| Tasks per user | Search time |
+| ---: | ---: |
+| 100 | 1.7 ms |
+| 1,000 | 16.7 ms |
+| 10,000 | 177 ms |
+| 50,000 | 926 ms |
+
+That is about 18 µs per task, mostly spent reading and parsing the JSON vectors rather than doing the math. A personal tracker rarely passes a few thousand tasks, so brute force is simple and exact here. It starts to hurt around tens of thousands of vectors per search: past about 100 ms the box feels sluggish, every search reads every vector from the database, and many users searching at once multiply that work. Searching across all users' tasks, with millions of vectors, would make it impossible.
+
+The fix is an **approximate nearest-neighbour (ANN) index**, which pgvector provides inside PostgreSQL. It checks a small, well-chosen part of the data instead of everything, and gives up a little accuracy (recall) for a large gain in speed:
+
+- **HNSW** (`CREATE INDEX ON tasks USING hnsw (embedding vector_cosine_ops)`) builds a layered graph that links each vector to its near neighbours. A search starts at the top layer and greedily walks closer to the query, so it touches roughly log(n) vectors. It gives the best speed and recall trade-off and works on an empty table, but it builds more slowly and uses more memory. `hnsw.ef_search` trades speed for recall.
+- **IVFFlat** (`USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100)`) groups vectors into `lists` clusters around centroids. A search scans only the `ivfflat.probes` clusters closest to the query. It builds faster and uses less memory, but it should be built after the data is loaded, because the clusters come from the existing rows, and its recall is usually lower than HNSW's at the same speed.
+
+The query then uses the `<=>` cosine-distance operator in SQL (`ORDER BY embedding <=> $1 LIMIT 10`), so only the top results leave the database. With a per-user filter, the index can return fewer than `limit` rows for small users, which pgvector's iterative index scans address. [pgvector indexing](https://github.com/pgvector/pgvector#indexing)
+
 ## Run the tests
 
-Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart.
+Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart.

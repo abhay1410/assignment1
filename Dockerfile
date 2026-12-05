@@ -1,4 +1,6 @@
-FROM node:24-alpine
+# Debian slim, not Alpine: the semantic search model runs on onnxruntime, whose Linux
+# binaries need glibc. On Alpine (musl) the model cannot load and search answers 503.
+FROM node:24-bookworm-slim
 
 WORKDIR /app
 COPY package.json package-lock.json ./
