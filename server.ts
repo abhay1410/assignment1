@@ -1,10 +1,13 @@
 import { createTaskServer } from "./app.ts";
 import { openConfiguredDatabase } from "./database-config.ts";
+import { createLocalEmbedder } from "./embeddings.ts";
 import { createGroqTaskParser } from "./smart-add.ts";
 
 const database = await openConfiguredDatabase();
 const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_API_KEY), process.env.COOKIE_SECURE === "1", {
   cacheEnabled: process.env.TASKS_CACHE !== "0",
+  // Loads the model on the first search, then keeps it in memory.
+  embedder: createLocalEmbedder(),
 });
 
 function stop() {

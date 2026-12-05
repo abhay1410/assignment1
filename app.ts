@@ -3,6 +3,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import type { DatabaseRow, TaskDatabase } from "./database.ts";
+import { EmbeddingUnavailableError, type Embedder } from "./embeddings.ts";
+import { searchTasks } from "./semantic-search.ts";
 import { createSessionStore } from "./sessions.ts";
 import { createTaskListCache, type TaskListQuery } from "./task-list-cache.ts";
 import { attachTaskSockets, type TaskChangeAction } from "./task-sockets.ts";
@@ -21,6 +23,10 @@ const taskNotFound = { error: "Task not found" };
 const invalidStatus = { error: "Status must be todo, in_progress, or done" };
 const invalidLogin = { error: "Invalid email or password." };
 const loginRequired = { error: "Sign in to continue." };
+const maxSearchLength = 500;
+const searchUnavailable = {
+  error: "Semantic search is unavailable right now because the language model could not be loaded. The rest of the app still works; try again shortly.",
+};
 const frontendFiles = new Map([
   ["/", { file: "index.html", contentType: "text/html; charset=utf-8" }],
   ["/login", { file: "login.html", contentType: "text/html; charset=utf-8" }],
@@ -224,7 +230,7 @@ export function createTaskServer(
   database: TaskDatabase,
   parseTask?: TaskParser,
   secureCookies = false,
-  { cacheEnabled = true, heartbeatMs }: { cacheEnabled?: boolean; heartbeatMs?: number } = {},
+  { cacheEnabled = true, heartbeatMs, embedder }: { cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder } = {},
 ) {
   const accounts = createAccountStore(database);
   const loginRetryAfter = createLoginRateLimiter();
@@ -503,6 +509,37 @@ export function createTaskServer(
       }
       if (path === "/tasks") {
         sendMethodNotAllowed(response, "GET, HEAD, POST");
+        return;
+      }
+      if (path === "/tasks/search") {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+        const query = new URLSearchParams(target.slice(path.length + 1));
+        const text = query.get("q")?.trim() ?? "";
+        if (!text || text.length > maxSearchLength) {
+          sendJson(response, 422, { error: `q must be between 1 and ${maxSearchLength} characters.` });
+          return;
+        }
+        const limit = readPageNumber(query.get("limit"), 10, 1);
+        if (limit === null || limit > 50) {
+          sendJson(response, 422, { error: "limit must be a whole number from 1 to 50." });
+          return;
+        }
+        if (!embedder) {
+          sendJson(response, 503, searchUnavailable);
+          return;
+        }
+        try {
+          sendJson(response, 200, await searchTasks(database, embedder, userId, text, limit));
+        } catch (error) {
+          if (!(error instanceof EmbeddingUnavailableError)) throw error;
+          // The model could not load. Only search is affected; every other route keeps working.
+          console.error("Semantic search is unavailable.", error.cause ?? error);
+          response.setHeader("Retry-After", 30);
+          sendJson(response, 503, searchUnavailable);
+        }
         return;
       }
       if (path === "/tasks/parse") {
