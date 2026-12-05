@@ -1,4 +1,5 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { embeddingJobIndex, sqliteEmbeddingBackfill, sqliteEmbeddingTriggers } from "./embedding-schema.ts";
 import { reminderDeliverySchema, reminderJobSchema, sqliteReminderTriggers } from "./reminder-schema.ts";
 
 export type SqlValue = string | number | null;
@@ -119,6 +120,9 @@ export function openTaskDatabase(path: string | URL) {
       }
       for (const sql of reminderDeliverySchema) database.exec(sql);
       database.exec(sqliteReminderTriggers);
+      database.exec(embeddingJobIndex);
+      database.exec(sqliteEmbeddingTriggers);
+      database.exec(sqliteEmbeddingBackfill);
     });
     return database;
   } catch (error) {

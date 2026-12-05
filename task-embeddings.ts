@@ -20,12 +20,20 @@ function vectorText(vector: number[]) {
   return JSON.stringify(vector);
 }
 
-/** Stores a task's vector. Returns false if the task no longer exists (it may have been deleted). */
-export async function saveTaskEmbedding(database: TaskDatabase, taskId: number, vector: number[], now = new Date()) {
+export type TaskText = { id: number; title: string; description: string | null };
+
+/**
+ * Stores the vector made from `task`'s title and description. It is saved only if the task
+ * still has exactly that text: if someone edited it while the model was running, the vector
+ * is out of date, and the newer job will make the right one. Returns whether it was saved.
+ */
+export async function saveTaskEmbedding(database: TaskDatabase, task: TaskText, vector: number[], now = new Date()) {
   const value = database.dialect === "postgres" ? "$1::vector" : "$1";
   const rows = await database.query(
-    `UPDATE tasks SET embedding = ${value}, embedded_at = $2 WHERE id = $3 RETURNING id`,
-    [vectorText(vector), now.toISOString(), taskId],
+    `UPDATE tasks SET embedding = ${value}, embedded_at = $2
+      WHERE id = $3 AND title = $4 AND description IS NOT DISTINCT FROM $5
+      RETURNING id`,
+    [vectorText(vector), now.toISOString(), task.id, task.title, task.description],
   );
   return rows.length > 0;
 }

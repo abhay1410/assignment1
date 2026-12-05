@@ -1,5 +1,6 @@
 import { Pool } from "pg";
 import type { TaskDatabase } from "./database.ts";
+import { postgresEmbeddingSchema } from "./embedding-schema.ts";
 import { embeddingDimensions } from "./embeddings.ts";
 import { postgresReminderTriggers, reminderDeliverySchema, reminderJobSchema } from "./reminder-schema.ts";
 
@@ -36,6 +37,7 @@ const schema = [
   "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS claimed_until TEXT",
   ...reminderDeliverySchema,
   ...postgresReminderTriggers,
+  ...postgresEmbeddingSchema,
 ];
 
 export async function openPostgresDatabase(connectionString: string): Promise<TaskDatabase> {
