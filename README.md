@@ -43,6 +43,7 @@ The image uses Node.js 24 on Debian slim and runs as the unprivileged `node` use
 | `TASKS_CACHE` | Set to `0` to disable the task list cache. The cache is on by default. |
 | `COOKIE_SECURE` | Set to `1` for HTTPS deployments so browsers only send the session cookie over a secure connection. |
 | `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
+| `MONGODB_URL` | MongoDB connection URL for the activity feed. Set it privately in Render; never commit it. Without it the feed is off. |
 | `MODEL_CACHE_DIR` | Folder for the downloaded search model. Defaults to `~/.cache/task-tracker-models`, outside the repository. |
 
 `GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
@@ -135,6 +136,7 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | `POST` | `/tasks` | Create a task. Returns `201` with the new task and its address in `Location`. |
 | `POST` | `/tasks/parse` | Send `{text}` and get a suggested `{title, description}`. Add `?multiple=true` to get `{tasks: [...]}`. |
 | `GET` | `/notifications` | List the signed-in user's notifications. |
+| `GET` | `/activity` | List the signed-in user's activity, newest first. Add `?limit=` (up to 50) and `?before=<next_before>` for older pages. Returns `503` if the feed is off or MongoDB is unreachable. |
 | `GET` | `/tasks/search?q=` | Rank the signed-in user's tasks by meaning. Returns `200` with scores, or `503` if the model is unavailable. |
 | `GET` | `/tasks` | List tasks in ID order. Returns `200` with an array. |
 | `GET` | `/tasks/{id}` | Read one task. Returns `200` with the task. |
@@ -329,6 +331,101 @@ The fix is an **approximate nearest-neighbour (ANN) index**, which pgvector prov
 
 The search query already uses the `<=>` operator with `ORDER BY ... LIMIT`, which is the shape these indexes speed up, so adding one needs no code change. This app has no index yet: a few thousand tasks per user scan in milliseconds. With a per-user filter, the index can return fewer than `limit` rows for small users, which pgvector's iterative index scans address. [pgvector indexing](https://github.com/pgvector/pgvector#indexing)
 
+## Activity feed
+
+**Recent activity**, under the task list, shows what you did and when: "Created ‘Buy milk’ · 2 minutes ago", "Marked ‘Call the plumber’ done · just now". It refreshes when a task changes, through the same WebSocket as the task list. **Show older** loads more. The events live in MongoDB, a second database next to PostgreSQL or SQLite.
+
+### Run it locally
+
+```powershell
+docker run -d --rm --name tracker-mongo -p 127.0.0.1:27017:27017 mongo:8
+$env:MONGODB_URL = 'mongodb://127.0.0.1:27017/tracker'
+npm start
+```
+
+The server logs `Activity feed: MongoDB`. Without `MONGODB_URL` it logs `Activity feed: off` and `GET /activity` answers `503`; everything else works as before. [`scripts/mongo-demo.ts`](scripts/mongo-demo.ts) shows documents and BSON types in a throwaway database.
+
+```powershell
+curl.exe --cookie $cookies "$api/activity?limit=2"
+```
+
+```json
+{ "events": [
+    { "id": "6b1563422135a7be09452a98", "at": "2026-12-06T16:41:21.623Z", "action": "updated",
+      "taskId": 7, "task": { "title": "Call the plumber", "description": null, "status": "done" }, "changes": ["status"] },
+    { "id": "6b15633a2135a7be09452a97", "at": "2026-12-06T16:39:37.659Z", "action": "created",
+      "taskId": 7, "task": { "title": "Call the plumber", "description": null, "status": "todo" } } ],
+  "next_before": "1796575177659-6b15633a2135a7be09452a97" }
+```
+
+### Why MongoDB for this
+
+PostgreSQL stays the source of truth for accounts, tasks, sessions and jobs. Those rows reference each other, change over time, and must stay consistent. Activity records behave differently:
+
+- **Append-only.** An event is written once and never updated, so there are no multi-row updates to keep consistent.
+- **Write-heavy.** Every task write produces one, and they pile up faster than tasks do.
+- **Read by one user at a time,** newest first, a page at a time. That is a single index range, never a join.
+- **The shape varies by event type.** An update carries `changes`. A Smart Add batch carries arrays of ids and snapshots. Future events, such as "reminder delivered", will carry other fields. A document store takes each shape as it comes, with no `ALTER TABLE` and no sparse columns.
+- **Expiry is built in.** A TTL index deletes old events with no cleanup job.
+
+Keeping that write stream in its own database also keeps it off the task database. At scale it could be sharded by `userId` separately. To be fair, at this app's size PostgreSQL alone could hold the feed in a table with a `JSONB` column and a scheduled `DELETE`. MongoDB here is a deliberate choice of the right tool for this data. It is not a necessity, and it costs a second database to run.
+
+"Schema-less" means the database does not check the shape. It buys free evolution: a new event type is just a new document. It costs safety: a typo such as `userid` would be stored silently and never shown. So the schema lives in code. `ActivityInput` in [`activity.ts`](activity.ts) is a TypeScript union that defines each action's fields, and every event is built through `record()`.
+
+### Document shape: embedded vs referenced
+
+```js
+{ _id: ObjectId("6b15…"),          // made by the app; its first 4 bytes are a timestamp
+  userId: 1,                        // referenced
+  action: "updated",                // "created" | "updated" | "deleted" | "smart_add"
+  taskId: 7,                        // referenced
+  task: { title: "Call the plumber", description: null, status: "done" },  // embedded snapshot
+  changes: ["status"],              // only on "updated": the fields the request changed
+  at: ISODate("2026-12-06T16:41:21.623Z") }   // a BSON date, used by both indexes
+```
+
+A Smart Add batch is one document with `taskIds: [8, 9]` and `tasks: [{…}, {…}]`.
+
+- **Embedded:** the task's title, description, status and reminder at that moment. The feed must still say "Deleted ‘Old idea’" after the row is gone, and "Created ‘Buy milk’" after it was renamed to "Buy oat milk". A reference to the current task would show the new name or nothing. Snapshots are small and never change, which is the classic case for embedding.
+- **Referenced:** `userId` and `taskId`. The feed only needs to know whose event it is. Copying the user's email into every event would leave stale copies behind. `taskId` links to the live task when it still exists, without duplicating it.
+
+### Why the two writes are not one transaction
+
+The task write commits in PostgreSQL first. Then the server sends the activity insert to MongoDB without waiting for it (`recordActivity` in [`app.ts`](app.ts)). If MongoDB is slow or down, the request still answers immediately and the failure is logged. With MongoDB stopped, a task create still returned `201` in 14 ms, and the log showed `Could not record "created" activity … ECONNREFUSED`.
+
+They are not in one transaction because they **cannot** share one. A PostgreSQL transaction covers only PostgreSQL, and a MongoDB transaction covers only MongoDB. Making both commit or both roll back would need a distributed protocol such as two-phase commit, coordinated by something outside both databases. That adds a network round trip to every write, and the task write could then fail or hang whenever MongoDB did. The feed is auxiliary, so it must not be able to break or slow down the thing it describes.
+
+The trade-off is accepted on purpose. Writing after the commit means the feed never shows an event for a task write that did not happen. It can **miss** one, if MongoDB is down or the process stops between the two writes. If the feed had to be complete, the fix would be a transactional **outbox**: insert the event into a PostgreSQL table in the same transaction as the task, and let a worker copy it to MongoDB and retry until it succeeds. That is the same job-queue pattern as Day 7's reminders. You get at-least-once delivery, so the copy must ignore duplicates.
+
+### Cursor pagination, not offset
+
+`GET /activity` returns `next_before`. Pass it back as `?before=` to get the next older page. The cursor is the last event's time plus its `_id` (`1796575177659-6b15…`). The next page is "events older than that", read straight from the index.
+
+Offset pagination (`?offset=20`) breaks on a feed that keeps growing. While you read page 1, three new events push everything down by three, so page 2 would repeat three events you already saw. A deleted event would make you skip one instead. A cursor is anchored to an event, not a position, so new events cannot shift older pages; a test inserts events between pages to check this. It is also faster: offset makes the database walk past every skipped entry, while a cursor jumps to its place in the index. The `_id` breaks ties between events in the same millisecond. `limit` defaults to 20 and is capped at 50.
+
+### Indexes and what the TTL index does
+
+[`ensureActivityIndexes`](activity.ts) runs on start and does nothing if the indexes already exist:
+
+- **`{ userId: 1, at: -1, _id: -1 }`** matches the feed query exactly: one user, newest first, `_id` as tie-breaker. `explain()` shows the query reading this index with no in-memory `SORT` stage, which a test checks.
+- **`{ at: 1 }` with `expireAfterSeconds: 2592000`** is the TTL index for 30 days.
+
+The TTL index is an ordinary index on a date field plus an expiry setting. A background thread on the primary, the TTL monitor, wakes up every 60 seconds. It walks the index from the oldest `at` up to "now minus 30 days" and deletes those documents with normal deletes, which replicate to the secondaries like any other write. Because it runs once a minute and yields to other work, a document can outlive its 30 days by a minute or more under load. Expiry is "eventually", not exact. Only documents whose field is a BSON date expire. A document with `at` missing, or stored as a string, would stay forever, which is another reason the shape is fixed in code. A TTL index must be on a single field.
+
+### When a document database is the wrong choice
+
+The tasks themselves. A task belongs to a user, has jobs and notifications that point at it, must be deleted together with them (`ON DELETE CASCADE`), and must be checked by constraints (status values, unique emails). Writes such as "save the task and queue its reminder" must be atomic. Those are relations, constraints and multi-table transactions, which is what a relational database is built for. In MongoDB every one of those rules would move into application code, and a bug there would leave orphaned or inconsistent data. The same goes for money: a ledger where transfers must balance across accounts belongs in a relational database.
+
+### Production: MongoDB Atlas
+
+1. Create a free **M0** cluster at [MongoDB Atlas](https://www.mongodb.com/cloud/atlas/register).
+2. Under **Database Access**, add a database user with a generated password.
+3. Under **Network Access**, allow `0.0.0.0/0`. Render's Free plan has no fixed outbound IP address, so Atlas cannot list it. The strong password and TLS then protect the database.
+4. Choose **Connect → Drivers** and copy the `mongodb+srv://…` string. Add the database name before the `?`, for example `…mongodb.net/tracker?retryWrites=true&w=majority`.
+5. In Render, add it as the `MONGODB_URL` secret on the tracker service and redeploy. The log shows `Activity feed: MongoDB`, and the indexes are created on that first start.
+
 ## Run the tests
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.
+
+Activity tests run against an in-memory fake store that follows the same rules as MongoDB. Set `$env:TEST_MONGODB_URL = 'mongodb://127.0.0.1:27017'` to run the same tests against real MongoDB as well, including the index checks. Each test uses its own throwaway database.
