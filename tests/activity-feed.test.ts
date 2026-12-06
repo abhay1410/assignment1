@@ -44,15 +44,28 @@ async function startServer(t: TestContext, activity?: ActivityStore) {
       },
     };
   }
-  return { sqlite, baseUrl, signIn, alice: signIn("alice@example.com"), bob: signIn("bob@example.com") };
+  /** What the request put in the outbox, oldest first, without the user id. */
+  function outboxEvents() {
+    return sqlite.prepare("SELECT event FROM activity_outbox ORDER BY id").all()
+      .map((row) => { const { userId, ...event } = JSON.parse(String(row.event)); return event; });
+  }
+
+  /** Stands in for the worker (Phase 4): copies every waiting outbox row into the store. */
+  async function copyOutbox() {
+    assert.ok(activity);
+    const rows = sqlite.prepare("SELECT id, event FROM activity_outbox WHERE status = 'pending' ORDER BY id").all();
+    for (const row of rows) {
+      await activity.record(JSON.parse(String(row.event)));
+      sqlite.prepare("UPDATE activity_outbox SET status = 'done' WHERE id = ?").run(row.id);
+    }
+  }
+
+  return { sqlite, baseUrl, signIn, outboxEvents, copyOutbox, alice: signIn("alice@example.com"), bob: signIn("bob@example.com") };
 }
 
-/** Activity is written without waiting, so give the store a moment to finish. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
-
-test("Every kind of task write appends one activity event with a snapshot of the task", async (t) => {
+test("Every kind of task write queues one activity event, with a snapshot of the task, in the outbox", async (t) => {
   const activity = createMemoryActivityStore();
-  const { alice } = await startServer(t, activity);
+  const { alice, outboxEvents } = await startServer(t, activity);
 
   const task = await alice.addTask("Call the plumber");
   assert.equal((await alice.send("PATCH", `/tasks/${task.id}`, { status: "done" })).status, 200);
@@ -67,10 +80,10 @@ test("Every kind of task write appends one activity event with a snapshot of the
   const { tasks: batch } = await saved.json();
 
   assert.equal((await alice.send("DELETE", `/tasks/${task.id}`)).status, 204);
-  await settle();
 
-  const events = (await activity.list(alice.userId)).events.reverse(); // oldest first, to read in order
-  assert.deepEqual(events.map(({ id, at, ...event }) => event), [
+  // Nothing went to MongoDB during the requests: every event is waiting in the outbox.
+  assert.equal(activity.documents.length, 0);
+  assert.deepEqual(outboxEvents(), [
     { action: "created", taskId: task.id, task: { title: "Call the plumber", description: null, status: "todo" } },
     { action: "updated", taskId: task.id, task: { title: "Call the plumber", description: null, status: "done" }, changes: ["status"] },
     {
@@ -89,7 +102,7 @@ test("Every kind of task write appends one activity event with a snapshot of the
 
 test("A failed or rejected write records nothing", async (t) => {
   const activity = createMemoryActivityStore();
-  const { alice, bob } = await startServer(t, activity);
+  const { alice, bob, outboxEvents } = await startServer(t, activity);
   const task = await alice.addTask("Private task");
 
   for (const [method, path, body] of [
@@ -103,27 +116,47 @@ test("A failed or rejected write records nothing", async (t) => {
   }
   const stolen = await bob.send("DELETE", `/tasks/${task.id}`); // not Bob's task
   assert.equal(stolen.status, 404);
-  await settle();
-  assert.equal(activity.documents.length, 1, "only Alice's successful create");
+  assert.deepEqual(outboxEvents().map((event) => event.action), ["created"], "only Alice's successful create");
 });
 
-test("If the activity store fails, the task write still succeeds and the failure is logged", async (t) => {
-  const errors: unknown[][] = [];
-  t.mock.method(console, "error", (...args: unknown[]) => errors.push(args));
+test("Task writes never touch MongoDB: with the store down they succeed, and their events wait in the outbox", async (t) => {
   const brokenStore: ActivityStore = {
     record: async () => { throw new Error("MongoDB is down"); },
     list: async () => { throw new Error("MongoDB is down"); },
   };
-  const { alice } = await startServer(t, brokenStore);
+  const { alice, sqlite } = await startServer(t, brokenStore);
 
   const task = await alice.addTask("Call the plumber");
   assert.equal((await alice.send("PATCH", `/tasks/${task.id}`, { status: "done" })).status, 200);
   const list = await alice.get("/tasks");
   assert.deepEqual((await list.json()).map((item: { status: string }) => item.status), ["done"]);
-  await settle();
-  assert.equal(errors.length, 2);
-  assert.match(String(errors[0][0]), /Could not record "created" activity/);
-  assert.equal(errors[0][1], "MongoDB is down");
+  const waiting = sqlite.prepare("SELECT status, COUNT(*) AS n FROM activity_outbox GROUP BY status").all();
+  assert.deepEqual(waiting.map((row) => ({ ...row })), [{ status: "pending", n: 2 }]);
+});
+
+test("If the event cannot be queued, the task write fails too: both or neither", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const { alice, sqlite } = await startServer(t, createMemoryActivityStore());
+  const task = await alice.addTask("Call the plumber");
+  sqlite.exec("DROP TABLE activity_outbox"); // the outbox INSERT will now fail inside the transaction
+
+  for (const [method, path, body] of [
+    ["POST", "/tasks", { title: "Never saved" }],
+    ["PATCH", `/tasks/${task.id}`, { status: "done" }],
+    ["DELETE", `/tasks/${task.id}`],
+  ] as const) {
+    const response = await alice.send(method, path, body);
+    assert.equal(response.status, 500, `${method} ${path}`);
+    await response.body?.cancel();
+  }
+  const rows = sqlite.prepare("SELECT title, status FROM tasks").all().map((row) => ({ ...row }));
+  assert.deepEqual(rows, [{ title: "Call the plumber", status: "todo" }], "nothing changed");
+});
+
+test("Without a configured feed, nothing is queued", async (t) => {
+  const { alice, sqlite } = await startServer(t);
+  await alice.addTask("Call the plumber");
+  assert.equal(Number(sqlite.prepare("SELECT COUNT(*) AS n FROM activity_outbox").get()?.n), 0);
 });
 
 type FeedPage = { events: { action: string; task?: { title: string } }[]; next_before: string | null };
@@ -144,10 +177,10 @@ async function readFeed(get: (path: string) => Promise<Response>, limit: number)
 
 /** Shared by the fake and the real MongoDB: the HTTP behaviour must be identical. */
 async function checkFeedOverHttp(t: TestContext, activity: ActivityStore) {
-  const { alice, bob } = await startServer(t, activity);
+  const { alice, bob, copyOutbox } = await startServer(t, activity);
   for (const title of ["One", "Two", "Three", "Four", "Five"]) await alice.addTask(title);
   await bob.addTask("Bob's secret");
-  await settle();
+  await copyOutbox();
 
   assert.deepEqual(await readFeed(alice.get, 2), ["Five", "Four", "Three", "Two", "One"]);
   assert.deepEqual(await readFeed(bob.get, 2), ["Bob's secret"]);
@@ -156,7 +189,7 @@ async function checkFeedOverHttp(t: TestContext, activity: ActivityStore) {
   const first = (await (await alice.get("/activity?limit=2")).json()) as FeedPage;
   await alice.addTask("Six");
   await alice.addTask("Seven");
-  await settle();
+  await copyOutbox();
   const second = (await (await alice.get(`/activity?limit=2&before=${encodeURIComponent(first.next_before!)}`)).json()) as FeedPage;
   assert.deepEqual(second.events.map((event) => event.task?.title), ["Three", "Two"]);
 }

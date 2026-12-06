@@ -2,7 +2,8 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
-import type { DatabaseRow, TaskDatabase } from "./database.ts";
+import { insertOutboxEvent } from "./activity-outbox.ts";
+import type { DatabaseRow, SqlValue, TaskDatabase, TaskTransaction } from "./database.ts";
 import {
   defaultActivityPageSize,
   InvalidCursorError,
@@ -309,23 +310,28 @@ export function createTaskServer(
   }
 
   /**
-   * Appends an event to the activity feed AFTER the task write has committed, without waiting.
-   * "Fire-and-forget": the response does not wait for MongoDB, and if MongoDB is down the task
-   * is still saved; the failure is only logged. The feed is a side record, not the source of truth.
+   * Puts an activity event in the outbox, inside the task write's own transaction: the task and
+   * its event commit together or not at all. The request never talks to MongoDB; the worker
+   * copies outbox rows there (activity-relay.ts). Without a configured feed, nothing is queued.
    */
-  function recordActivity(input: ActivityInput) {
+  async function addActivityToOutbox(tx: TaskTransaction, event: ActivityInput) {
     if (!activity) return;
-    activity.record(input).catch((error) => {
-      console.error(`Could not record "${input.action}" activity for user ${input.userId}.`, error instanceof Error ? error.message : error);
+    const { sql, values } = insertOutboxEvent(event, new Date());
+    await tx.query(sql, values);
+  }
+
+  /** Runs a PUT or PATCH and, if the task was found, queues its "updated" event in the same transaction. */
+  function updateWithActivity(userId: number, changes: string[], sql: string, values: SqlValue[]) {
+    return database.withTransaction(async (tx) => {
+      const [row] = await tx.query(sql, values);
+      if (row) await addActivityToOutbox(tx, { action: "updated", userId, taskId: Number(row.id), task: taskSnapshot(formatTask(row)), changes });
+      return row;
     });
   }
 
-  function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined, changes: string[]) {
+  function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined) {
     const task = row && formatTask(row);
-    if (task) {
-      recordTaskChanges(userId, "updated", [task]);
-      recordActivity({ action: "updated", userId, taskId: Number(task.id), task: taskSnapshot(task), changes });
-    }
+    if (task) recordTaskChanges(userId, "updated", [task]);
     sendTask(response, task);
   }
 
@@ -556,13 +562,19 @@ export function createTaskServer(
             return;
           }
           const tasks = await drafts.save(userId, smartAddToken, async (suggestions) => {
-            const results = await database.transaction(suggestions.map((task) => ({
-              sql: insertTask,
-              values: [userId, task.title, task.description, "todo", 1, null],
-            })));
-            const saved = results.map(([task]) => formatCreatedTask(task));
+            // All the tasks and ONE event for the whole batch, in one transaction.
+            const saved = await database.withTransaction(async (tx) => {
+              const created = [];
+              for (const task of suggestions) {
+                const [row] = await tx.query(insertTask, [userId, task.title, task.description, "todo", 1, null]);
+                created.push(formatCreatedTask(row));
+              }
+              await addActivityToOutbox(tx, {
+                action: "smart_add", userId, taskIds: created.map((task) => Number(task.id)), tasks: created.map(taskSnapshot),
+              });
+              return created;
+            });
             recordTaskChanges(userId, "created", saved);
-            recordActivity({ action: "smart_add", userId, taskIds: saved.map((task) => Number(task.id)), tasks: saved.map(taskSnapshot) });
             return saved;
           });
           if (!tasks) {
@@ -583,10 +595,14 @@ export function createTaskServer(
           return;
         }
 
-        const [row] = await database.query(insertTask, [userId, input.title, input.description, input.status, 0, input.remindAt ?? null]);
-        const task = formatCreatedTask(row);
+        const task = await database.withTransaction(async (tx) => {
+          const [row] = await tx.query(insertTask, [userId, input.title, input.description, input.status, 0, input.remindAt ?? null]);
+          const created = formatCreatedTask(row);
+          // The event needs the new task's id, which only exists after the INSERT above.
+          await addActivityToOutbox(tx, { action: "created", userId, taskId: Number(created.id), task: taskSnapshot(created) });
+          return created;
+        });
         recordTaskChanges(userId, "created", [task]);
-        recordActivity({ action: "created", userId, taskId: Number(task.id), task: taskSnapshot(task) });
         response.setHeader("Location", `/tasks/${task.id}`);
         sendJson(response, 201, task);
         return;
@@ -667,11 +683,10 @@ export function createTaskServer(
           }
           const input = readTaskReplacement(body, response);
           if (input) {
-            const [task] = await database.query(updateTask, [
+            sendUpdatedTask(response, userId, await updateWithActivity(userId, changedFields(input), updateTask, [
               input.title, input.description, input.status, id, userId,
               input.remindAt === undefined ? 0 : 1, input.remindAt ?? null,
-            ]);
-            sendUpdatedTask(response, userId, task, changedFields(input));
+            ]));
           }
           return;
         }
@@ -690,7 +705,7 @@ export function createTaskServer(
             return;
           }
 
-          const [task] = await database.query(patchTask, [
+          sendUpdatedTask(response, userId, await updateWithActivity(userId, changedFields(changes), patchTask, [
             title ?? null,
             description === undefined ? 0 : 1,
             description ?? null,
@@ -699,19 +714,23 @@ export function createTaskServer(
             userId,
             remindAt === undefined ? 0 : 1,
             remindAt ?? null,
-          ]);
-          sendUpdatedTask(response, userId, task, changedFields(changes));
+          ]));
           return;
         }
         case "DELETE": {
-          const [deleted] = await database.query(deleteTask, [id, userId]);
-          if (!deleted) {
+          const task = await database.withTransaction(async (tx) => {
+            const [deleted] = await tx.query(deleteTask, [id, userId]);
+            if (!deleted) return;
+            const removed = formatTask(deleted);
+            // The row is gone after this, so the event keeps a snapshot of what it was.
+            await addActivityToOutbox(tx, { action: "deleted", userId, taskId: Number(removed.id), task: taskSnapshot(removed) });
+            return removed;
+          });
+          if (!task) {
             sendJson(response, 404, taskNotFound);
             return;
           }
-          const task = formatTask(deleted);
           recordTaskChanges(userId, "deleted", [task]);
-          recordActivity({ action: "deleted", userId, taskId: Number(task.id), task: taskSnapshot(task) });
           response.statusCode = 204;
           response.end();
           return;
