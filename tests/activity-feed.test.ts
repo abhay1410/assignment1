@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { test, type TestContext } from "node:test";
 import { MongoClient } from "mongodb";
 import { createMemoryActivityStore, createMongoActivityStore, type ActivityStore } from "../activity.ts";
+import { createOutboxQueue, relayNextActivity } from "../activity-relay.ts";
 import { createTaskServer } from "../app.ts";
 import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
 
@@ -51,17 +52,14 @@ async function startServer(t: TestContext, activity?: ActivityStore) {
   }
 
   /**
-   * Stands in for the worker (Phase 4): copies every waiting outbox row into the store.
-   * `replayAll` copies rows already done too, like a worker that crashed before marking them.
+   * Runs the worker's relay until the outbox is empty, as the worker process does in production.
+   * `replayAll` first sends rows already done back to waiting, like a worker that crashed before marking them.
    */
   async function copyOutbox({ replayAll = false } = {}) {
     assert.ok(activity);
-    const rows = sqlite.prepare(`SELECT id, event, created_at FROM activity_outbox
-      ${replayAll ? "" : "WHERE status = 'pending'"} ORDER BY id`).all();
-    for (const row of rows) {
-      await activity.record(JSON.parse(String(row.event)), { at: new Date(String(row.created_at)), outboxId: Number(row.id) });
-      sqlite.prepare("UPDATE activity_outbox SET status = 'done' WHERE id = ?").run(row.id);
-    }
+    if (replayAll) sqlite.exec("UPDATE activity_outbox SET status = 'pending'");
+    const outbox = createOutboxQueue(useSqliteDatabase(sqlite));
+    while (await relayNextActivity(outbox, activity, { info() {}, error() {} }));
   }
 
   return { sqlite, baseUrl, signIn, outboxEvents, copyOutbox, alice: signIn("alice@example.com"), bob: signIn("bob@example.com") };
