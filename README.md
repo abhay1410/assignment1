@@ -60,6 +60,24 @@ Create a Neon Free PostgreSQL project and copy its TLS-enabled connection URL fr
 
 The first switch from hosted SQLite starts with an empty PostgreSQL database. Create a live account after that deploy. Local development continues to use its own `tasks.sqlite` file by default.
 
+### Schema setup during a deploy
+
+A deploy starts the new instance while the old one, worker included, is still running against the same database. The new instance's schema setup and the old worker's job claims used to be able to **deadlock**. Setup takes `tasks` first (`ALTER TABLE … ADD COLUMN IF NOT EXISTS` locks the table exclusively even when the column exists) and `jobs` second (`CREATE INDEX IF NOT EXISTS`). A claim takes `jobs` first (it updates the job) and `tasks` second (it reads the task). Each ends up waiting for the other, and PostgreSQL cancels one with `deadlock detected`. A test that recreates this made the new instance fail to start 3 times out of 3. On Render that is a failed deploy.
+
+[`setUpSchema`](postgres.ts) now does three things:
+
+1. **Skip when nothing changed.** A fingerprint of the schema statements is stored in a `schema_version` table. If it matches, setup runs no DDL at all, so there is nothing to deadlock with. That covers every start except the first one after the schema itself changes.
+2. **Wait at most 1 second for a lock** (`SET LOCAL lock_timeout`). While setup waits, it holds `tasks` exclusively, and every task query in the running app waits behind it. A short limit keeps that pause short.
+3. **Retry.** A deadlock (`40P01`) or a lock wait that ran out (`55P03`) rolls setup back, which releases its locks so the worker can finish. Setup tries again half a second later, up to 20 times, and logs each retry.
+
+Tests in [`tests/postgres-schema-setup.test.ts`](tests/postgres-schema-setup.test.ts) cover each case:
+
+- A deploy with no schema change starts in about 0.1 s next to an open claim.
+- The deadlock case: setup retries, and both the new instance and the worker's claim succeed.
+- A slow worker transaction: the running app's task reads never wait more than about a second at a time while setup waits.
+
+The embedding backfill ("queue a job for tasks without a vector") is data, not schema, so it still runs on every start.
+
 ## Create an account
 
 `POST /auth/signup` accepts an email and password and returns `201` with the new account's ID, email, and creation time. The server trims and lowercases email addresses. Passwords must have at least eight characters and fit within bcrypt's 72-byte UTF-8 limit. The database stores a salted bcrypt hash with cost 12.
@@ -445,4 +463,4 @@ The tasks themselves. A task belongs to a user, has jobs and notifications that 
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.
 
-Activity tests run against an in-memory fake store that follows the same rules as MongoDB. The outbox and relay tests run on SQLite, and on PostgreSQL when `TEST_DATABASE_URL` is set; each of those creates its own scratch database ([`tests/scratch-postgres.ts`](tests/scratch-postgres.ts)), because test files run at the same time and one file's schema setup can deadlock with another file's queries in a shared database. Set `$env:TEST_MONGODB_URL = 'mongodb://127.0.0.1:27017'` to run the same tests against real MongoDB as well, including the index checks. Each test uses its own throwaway database.
+Activity tests run against an in-memory fake store that follows the same rules as MongoDB. The outbox and relay tests run on SQLite, and on PostgreSQL when `TEST_DATABASE_URL` is set; each of those creates its own scratch database ([`tests/scratch-postgres.ts`](tests/scratch-postgres.ts)), because test files run at the same time and share one server. Set `$env:TEST_MONGODB_URL = 'mongodb://127.0.0.1:27017'` to run the same tests against real MongoDB as well, including the index checks. Each test uses its own throwaway database.

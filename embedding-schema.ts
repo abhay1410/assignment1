@@ -60,11 +60,13 @@ export const postgresEmbeddingSchema = [
   `CREATE OR REPLACE TRIGGER tasks_schedule_embedding
     AFTER INSERT OR UPDATE OF title, description ON tasks
     FOR EACH ROW EXECUTE FUNCTION schedule_task_embedding()`,
-  `INSERT INTO jobs (type, task_id, payload, run_at)
+];
+
+/** Data, not schema: runs on every start, even when the schema is already up to date. */
+export const postgresEmbeddingBackfill = `INSERT INTO jobs (type, task_id, payload, run_at)
   SELECT 'embed_task', task.id, json_build_object('task_id', task.id, 'user_id', task.user_id)::text, ${postgresNow}
   FROM tasks AS task
   WHERE task.embedding IS NULL AND NOT EXISTS (
     SELECT 1 FROM jobs WHERE jobs.task_id = task.id AND jobs.type = 'embed_task'
       AND jobs.status IN ('pending', 'running', 'failed')
-  )`,
-];
+  )`;
