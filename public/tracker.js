@@ -233,6 +233,7 @@ function connectTaskSocket() {
     applyTaskChange(change);
     // Tasks changed, so open search results may be out of date: search again after a pause.
     if (searchInput.value.trim()) scheduleSearch();
+    scheduleActivityRefresh();
     refreshStaleTaskList();
   });
   socket.addEventListener("close", ({ code }) => {
@@ -494,6 +495,108 @@ searchForm.addEventListener("submit", (event) => {
   runSearch();
 });
 
+// ---- Activity feed -----------------------------------------------------------
+// The last few things you did, newest first, from GET /activity (stored in MongoDB).
+const activityList = document.querySelector("#activity-list");
+const activityStatus = document.querySelector("#activity-status");
+const activityMore = document.querySelector("#activity-more");
+const activityPageSize = 5;
+const relativeTime = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+let activityCursor = null;
+let activityController;
+let activityRefreshTimer;
+
+/** "just now", "2 min ago", "3 hours ago", "yesterday"… */
+function timeAgo(iso, now = Date.now()) {
+  const seconds = Math.round((Date.parse(iso) - now) / 1000);
+  if (Math.abs(seconds) < 45) return "just now";
+  for (const [unit, size] of [["day", 86400], ["hour", 3600], ["minute", 60]]) {
+    if (Math.abs(seconds) >= size) return relativeTime.format(Math.round(seconds / size), unit);
+  }
+  return relativeTime.format(seconds, "second");
+}
+
+function quoted(title) {
+  return `‘${title}’`;
+}
+
+/** Turns one stored event into a sentence. Each action has its own document shape. */
+function describeActivity(event) {
+  switch (event.action) {
+    case "created":
+      return `Created ${quoted(event.task.title)}`;
+    case "deleted":
+      return `Deleted ${quoted(event.task.title)}`;
+    case "smart_add":
+      return `Added ${event.tasks.length} ${event.tasks.length === 1 ? "task" : "tasks"} with Smart Add: ${event.tasks.map((task) => quoted(task.title)).join(", ")}`;
+    case "updated": {
+      const title = quoted(event.task.title);
+      if (event.changes.length === 1 && event.changes[0] === "status") {
+        if (event.task.status === "done") return `Marked ${title} done`;
+        if (event.task.status === "in_progress") return `Started ${title}`;
+        return `Moved ${title} back to todo`;
+      }
+      if (event.changes.length === 1 && event.changes[0] === "remind_at") {
+        return event.task.remind_at ? `Set a reminder for ${title}` : `Cleared the reminder for ${title}`;
+      }
+      return `Edited ${title}`;
+    }
+    default:
+      return "Changed a task"; // an action this page does not know yet
+  }
+}
+
+function renderActivity(event) {
+  const item = document.createElement("li");
+  const text = document.createElement("span");
+  text.textContent = describeActivity(event);
+  const time = document.createElement("time");
+  time.dateTime = event.at;
+  time.title = new Date(event.at).toLocaleString();
+  time.textContent = timeAgo(event.at);
+  item.append(text, time);
+  return item;
+}
+
+async function loadActivity({ older = false } = {}) {
+  activityController?.abort();
+  const controller = new AbortController();
+  activityController = controller;
+  const query = new URLSearchParams({ limit: String(activityPageSize) });
+  if (older && activityCursor) query.set("before", activityCursor);
+  activityMore.disabled = true;
+  try {
+    const { events, next_before } = await requestApi(`/activity?${query}`, { signal: controller.signal });
+    if (controller.signal.aborted) return;
+    const items = events.map(renderActivity);
+    if (older) activityList.append(...items);
+    else activityList.replaceChildren(...items);
+    activityCursor = next_before;
+    activityMore.hidden = !next_before;
+    showMessage(activityStatus, activityList.childElementCount ? "" : "Nothing yet. Your changes to tasks will appear here.");
+  } catch (error) {
+    if (controller.signal.aborted || redirectingToLogin) return;
+    // A 503 means only the feed is down or switched off: the rest of the page keeps working.
+    if (!older) activityList.replaceChildren();
+    activityMore.hidden = true;
+    showMessage(activityStatus, error.message);
+  } finally {
+    activityMore.disabled = false;
+  }
+}
+
+/** After a task changes, reload the newest events. The event is written just after the change. */
+function scheduleActivityRefresh() {
+  clearTimeout(activityRefreshTimer);
+  activityRefreshTimer = setTimeout(() => loadActivity(), 500);
+}
+
+activityMore.addEventListener("click", () => loadActivity({ older: true }));
+// Keep "2 min ago" accurate without asking the server again.
+setInterval(() => {
+  for (const time of activityList.querySelectorAll("time")) time.textContent = timeAgo(time.dateTime);
+}, 30_000);
+
 signOutButton.addEventListener("click", async () => {
   signOutButton.disabled = true;
   showMessage(accountError);
@@ -517,4 +620,5 @@ requestApi("/auth/me").then((account) => {
   }
 });
 loadTasks();
+loadActivity();
 connectTaskSocket();

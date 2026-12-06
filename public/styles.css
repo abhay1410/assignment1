@@ -254,6 +254,24 @@ textarea { resize: vertical; }
 .match-bar span { display: block; height: 100%; background: var(--primary); border-radius: inherit; }
 
 .task-results { padding: 1rem 1.5rem 1.5rem; }
+
+.activity { display: grid; gap: .625rem; padding: 1.25rem 1.5rem 1.5rem; border-top: 1px solid var(--line); }
+.activity-heading { font-size: 1.0625rem; }
+.activity-status { color: var(--muted); font-size: .875rem; }
+.activity-list { display: grid; padding: 0; margin: 0; list-style: none; }
+.activity-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  padding: .5rem 0;
+  border-bottom: 1px solid var(--line);
+  font-size: .9375rem;
+  overflow-wrap: anywhere;
+}
+.activity-list li:last-child { border-bottom: 0; }
+.activity-list time { flex: 0 0 auto; color: var(--muted); font-size: .8125rem; white-space: nowrap; }
+#activity-more { justify-self: start; }
 .task-list { display: grid; gap: .75rem; padding: 0; margin: 0; list-style: none; }
 
 .task-card {
@@ -311,6 +329,6 @@ textarea { resize: vertical; }
   .app-icon { width: 2.875rem; height: 2.875rem; }
   .account-area { flex-basis: 100%; max-width: none; margin-inline-start: 0; }
   .account-summary { justify-content: space-between; }
-  .compose, .tasks-header, .search, .task-results { padding-inline: 1rem; }
+  .compose, .tasks-header, .search, .task-results, .activity { padding-inline: 1rem; }
   .task-card { align-items: flex-start; flex-direction: column; }
 }
