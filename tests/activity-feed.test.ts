@@ -50,12 +50,16 @@ async function startServer(t: TestContext, activity?: ActivityStore) {
       .map((row) => { const { userId, ...event } = JSON.parse(String(row.event)); return event; });
   }
 
-  /** Stands in for the worker (Phase 4): copies every waiting outbox row into the store. */
-  async function copyOutbox() {
+  /**
+   * Stands in for the worker (Phase 4): copies every waiting outbox row into the store.
+   * `replayAll` copies rows already done too, like a worker that crashed before marking them.
+   */
+  async function copyOutbox({ replayAll = false } = {}) {
     assert.ok(activity);
-    const rows = sqlite.prepare("SELECT id, event FROM activity_outbox WHERE status = 'pending' ORDER BY id").all();
+    const rows = sqlite.prepare(`SELECT id, event, created_at FROM activity_outbox
+      ${replayAll ? "" : "WHERE status = 'pending'"} ORDER BY id`).all();
     for (const row of rows) {
-      await activity.record(JSON.parse(String(row.event)));
+      await activity.record(JSON.parse(String(row.event)), { at: new Date(String(row.created_at)), outboxId: Number(row.id) });
       sqlite.prepare("UPDATE activity_outbox SET status = 'done' WHERE id = ?").run(row.id);
     }
   }
@@ -192,6 +196,10 @@ async function checkFeedOverHttp(t: TestContext, activity: ActivityStore) {
   await copyOutbox();
   const second = (await (await alice.get(`/activity?limit=2&before=${encodeURIComponent(first.next_before!)}`)).json()) as FeedPage;
   assert.deepEqual(second.events.map((event) => event.task?.title), ["Three", "Two"]);
+
+  // Every row delivered a second time: the feed still shows each event once.
+  await copyOutbox({ replayAll: true });
+  assert.deepEqual(await readFeed(alice.get, 3), ["Seven", "Six", "Five", "Four", "Three", "Two", "One"]);
 }
 
 test("GET /activity pages newest first, privately, and stays stable while new events arrive", async (t) => {

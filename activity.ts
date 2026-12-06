@@ -1,4 +1,4 @@
-import { ObjectId, type Collection, type Db, type Filter } from "mongodb";
+import { MongoServerError, ObjectId, type Collection, type Db, type Filter } from "mongodb";
 
 // ---- The document shape ------------------------------------------------------
 // One document per task write. The task is EMBEDDED as a snapshot (a copy of how it
@@ -28,10 +28,38 @@ export type ActivityEvent = Omit<ActivityDocument, "_id" | "at" | "userId"> & { 
 
 export type ActivityPage = { events: ActivityEvent[]; next_before: string | null };
 
+/**
+ * How a copied outbox row is recorded. `at` is when the task write happened (the row's
+ * created_at), and `outboxId` makes the copy idempotent: recording the same row again does nothing.
+ */
+export type RecordOptions = { at?: Date; outboxId?: number };
+
 /** Anything that can save and list activity. The app depends on this shape, so tests can use a fake. */
 export interface ActivityStore {
-  record(input: ActivityInput): Promise<void>;
+  /** Returns true if the event was stored now, false if this outbox row was already there. */
+  record(input: ActivityInput, options?: RecordOptions): Promise<boolean>;
   list(userId: number, options?: { before?: string; limit?: number }): Promise<ActivityPage>;
+}
+
+// ---- Dedupe: one document per outbox row ---------------------------------------
+// The worker delivers "at least once": if it copies a row to MongoDB and crashes before
+// marking the row done, it copies the same row again later. So the copy must be idempotent.
+//
+// The trick: the document's _id is not random, it is MADE FROM the outbox row. An ObjectId is
+// 12 bytes: 4 bytes of time (seconds) + 8 more. We put the event's time in the first 4 and the
+// outbox id in the other 8. The same row always gives the same _id, and MongoDB refuses a second
+// document with an _id that exists (error 11000, "duplicate key"). _id is always unique, so this
+// needs no extra index, and works even before our own indexes are created.
+
+export function outboxDocumentId(outboxId: number, at: Date) {
+  const bytes = Buffer.alloc(12);
+  bytes.writeUInt32BE(Math.floor(at.getTime() / 1000), 0);
+  bytes.writeBigUInt64BE(BigInt(outboxId), 4);
+  return new ObjectId(bytes);
+}
+
+function documentId({ at, outboxId }: { at: Date; outboxId?: number }) {
+  return outboxId === undefined ? new ObjectId() : outboxDocumentId(outboxId, at);
 }
 
 export const maxActivityPageSize = 50;
@@ -86,8 +114,15 @@ export function createMongoActivityStore(database: Db, now = () => new Date()): 
   const collection = database.collection<ActivityDocument>("activity");
 
   return {
-    async record(input) {
-      await collection.insertOne({ ...input, at: now(), _id: new ObjectId() } as ActivityDocument);
+    async record(input, { at = now(), outboxId } = {}) {
+      try {
+        await collection.insertOne({ ...input, at, _id: documentId({ at, outboxId }) } as ActivityDocument);
+        return true;
+      } catch (error) {
+        // Already copied before: the earlier copy is identical, so there is nothing to do.
+        if (error instanceof MongoServerError && error.code === 11000) return false;
+        throw error;
+      }
     },
 
     async list(userId, { before, limit } = {}) {
@@ -119,8 +154,11 @@ export function createMemoryActivityStore(now = () => new Date()): ActivityStore
 
   return {
     documents,
-    async record(input) {
-      documents.push({ ...input, at: now(), _id: new ObjectId() } as ActivityDocument);
+    async record(input, { at = now(), outboxId } = {}) {
+      const _id = documentId({ at, outboxId });
+      if (documents.some((document) => document._id.equals(_id))) return false;
+      documents.push({ ...input, at, _id } as ActivityDocument);
+      return true;
     },
     async list(userId, { before, limit } = {}) {
       const size = clampLimit(limit);

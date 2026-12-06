@@ -125,6 +125,49 @@ function storeContract(name: string, makeStore: (now: () => Date) => Promise<{ s
         await cleanup();
       }
     });
+
+    test("Copying the same outbox row again stores nothing new", async () => {
+      const { store, cleanup } = await makeStore(testClock().now);
+      try {
+        const at = new Date("2030-01-01T08:00:00.123Z");
+        assert.equal(await store.record(created(1, 7, "Call the plumber"), { at, outboxId: 41 }), true);
+        assert.equal(await store.record(created(1, 7, "Call the plumber"), { at, outboxId: 41 }), false, "a repeat copy");
+        // A different outbox row is a different event, even with the same content.
+        assert.equal(await store.record(created(1, 7, "Call the plumber"), { at, outboxId: 42 }), true);
+
+        const { events } = await store.list(1);
+        assert.equal(events.length, 2);
+        assert.ok(events.every((event) => event.at === "2030-01-01T08:00:00.123Z"), "the time of the task write, not of the copy");
+      } finally {
+        await cleanup();
+      }
+    });
+
+    test("Several workers copying the same row at once still leave one document", async () => {
+      const { store, cleanup } = await makeStore(testClock().now);
+      try {
+        const at = new Date("2030-01-01T08:00:00Z");
+        const results = await Promise.all(Array.from({ length: 5 }, () => store.record(created(1, 7), { at, outboxId: 9 })));
+        assert.deepEqual(results.filter(Boolean).length, 1);
+        assert.equal((await store.list(1)).events.length, 1);
+      } finally {
+        await cleanup();
+      }
+    });
+
+    test("An event copied late still sorts by when the task changed, and pages cleanly", async () => {
+      const { store, cleanup } = await makeStore(testClock().now);
+      try {
+        const minute = (n: number) => new Date(Date.parse("2030-01-01T08:00:00Z") + n * 60_000);
+        await store.record(created(1, 1, "First"), { at: minute(1), outboxId: 1 });
+        await store.record(created(1, 3, "Third"), { at: minute(3), outboxId: 3 });
+        // Row 2 failed to copy at first (MongoDB was down) and arrives last.
+        await store.record(created(1, 2, "Second"), { at: minute(2), outboxId: 2 });
+        assert.deepEqual(await collectAllPages(store, 1, 1), ["Third", "Second", "First"]);
+      } finally {
+        await cleanup();
+      }
+    });
   });
 }
 
