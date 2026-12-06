@@ -3,7 +3,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import type { DatabaseRow, TaskDatabase } from "./database.ts";
-import type { ActivityInput, ActivityStore, TaskSnapshot } from "./activity.ts";
+import {
+  defaultActivityPageSize,
+  InvalidCursorError,
+  maxActivityPageSize,
+  type ActivityInput,
+  type ActivityStore,
+  type TaskSnapshot,
+} from "./activity.ts";
 import { EmbeddingUnavailableError, type Embedder } from "./embeddings.ts";
 import { searchTasks } from "./semantic-search.ts";
 import { createSessionStore } from "./sessions.ts";
@@ -438,6 +445,43 @@ export function createTaskServer(
         response.setHeader("Content-Type", frontend.contentType);
         response.setHeader("Content-Length", content.length);
         response.end(request.method === "HEAD" ? undefined : content);
+        return;
+      }
+
+      if (path === "/activity") {
+        response.setHeader("Cache-Control", "no-store");
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+        const user = await sessions.currentUser(request);
+        if (typeof user?.id !== "number") {
+          sendJson(response, 401, loginRequired);
+          return;
+        }
+        const query = new URLSearchParams(target.slice(path.length + 1));
+        const limit = readPageNumber(query.get("limit"), defaultActivityPageSize, 1);
+        if (limit === null) {
+          sendJson(response, 422, { error: `limit must be a whole number from 1 to ${maxActivityPageSize}.` });
+          return;
+        }
+        if (!activity) {
+          sendJson(response, 503, { error: "The activity feed is not configured on this server." });
+          return;
+        }
+        try {
+          // Larger limits are capped at 50 rather than refused.
+          const page = await activity.list(user.id, { before: query.get("before") ?? undefined, limit: Math.min(limit, maxActivityPageSize) });
+          sendJson(response, 200, page);
+        } catch (error) {
+          if (error instanceof InvalidCursorError) {
+            sendJson(response, 422, { error: error.message });
+            return;
+          }
+          // MongoDB is unreachable: only the feed is affected.
+          console.error("Could not load the activity feed.", error instanceof Error ? error.message : error);
+          sendJson(response, 503, { error: "The activity feed is unavailable right now. Your tasks are not affected." });
+        }
         return;
       }
 

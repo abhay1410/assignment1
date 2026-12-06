@@ -126,6 +126,93 @@ test("If the activity store fails, the task write still succeeds and the failure
   assert.equal(errors[0][1], "MongoDB is down");
 });
 
+type FeedPage = { events: { action: string; task?: { title: string } }[]; next_before: string | null };
+
+async function readFeed(get: (path: string) => Promise<Response>, limit: number) {
+  const titles: string[] = [];
+  let path = `/activity?limit=${limit}`;
+  for (let page = 0; page < 50; page++) {
+    const response = await get(path);
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as FeedPage;
+    titles.push(...body.events.map((event) => event.task?.title ?? event.action));
+    if (!body.next_before) return titles;
+    path = `/activity?limit=${limit}&before=${encodeURIComponent(body.next_before)}`;
+  }
+  throw new Error("The feed never ended");
+}
+
+/** Shared by the fake and the real MongoDB: the HTTP behaviour must be identical. */
+async function checkFeedOverHttp(t: TestContext, activity: ActivityStore) {
+  const { alice, bob } = await startServer(t, activity);
+  for (const title of ["One", "Two", "Three", "Four", "Five"]) await alice.addTask(title);
+  await bob.addTask("Bob's secret");
+  await settle();
+
+  assert.deepEqual(await readFeed(alice.get, 2), ["Five", "Four", "Three", "Two", "One"]);
+  assert.deepEqual(await readFeed(bob.get, 2), ["Bob's secret"]);
+
+  // Page 1, then new activity, then page 2: page 2 continues where page 1 stopped.
+  const first = (await (await alice.get("/activity?limit=2")).json()) as FeedPage;
+  await alice.addTask("Six");
+  await alice.addTask("Seven");
+  await settle();
+  const second = (await (await alice.get(`/activity?limit=2&before=${encodeURIComponent(first.next_before!)}`)).json()) as FeedPage;
+  assert.deepEqual(second.events.map((event) => event.task?.title), ["Three", "Two"]);
+}
+
+test("GET /activity pages newest first, privately, and stays stable while new events arrive", async (t) => {
+  await checkFeedOverHttp(t, createMemoryActivityStore());
+});
+
+test("GET /activity works the same against real MongoDB", {
+  skip: !process.env.TEST_MONGODB_URL && "set TEST_MONGODB_URL to run against MongoDB",
+}, async (t) => {
+  const client = await MongoClient.connect(process.env.TEST_MONGODB_URL!, { serverSelectionTimeoutMS: 3_000 });
+  const database = client.db(`tracker_test_${randomBytes(4).toString("hex")}`);
+  t.after(async () => {
+    await database.dropDatabase();
+    await client.close();
+  });
+  await checkFeedOverHttp(t, createMongoActivityStore(database));
+});
+
+test("GET /activity checks its input, caps limit at 50, and needs a session", async (t) => {
+  const activity = createMemoryActivityStore();
+  const { alice, baseUrl } = await startServer(t, activity);
+  for (let i = 0; i < 55; i++) await activity.record({ action: "created", userId: alice.userId, taskId: i, task: { title: `T${i}`, description: null, status: "todo" } });
+
+  assert.equal(((await (await alice.get("/activity?limit=500")).json()) as FeedPage).events.length, 50);
+  assert.equal(((await (await alice.get("/activity")).json()) as FeedPage).events.length, 20);
+  for (const path of ["/activity?limit=0", "/activity?limit=ten", "/activity?before=yesterday", "/activity?before=12345"]) {
+    const response = await alice.get(path);
+    assert.equal(response.status, 422, path);
+    await response.body?.cancel();
+  }
+  assert.equal((await fetch(`${baseUrl}/activity`)).status, 401);
+  const post = await alice.send("POST", "/activity", {});
+  assert.equal(post.status, 405);
+  await post.body?.cancel();
+});
+
+test("Without a configured store, or with MongoDB down, GET /activity answers 503 and tasks still work", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const off = await startServer(t);
+  const notConfigured = await off.alice.get("/activity");
+  assert.equal(notConfigured.status, 503);
+  assert.match((await notConfigured.json()).error, /not configured/);
+  await off.alice.addTask("Still works");
+
+  const down = await startServer(t, {
+    record: async () => { throw new Error("down"); },
+    list: async () => { throw new Error("down"); },
+  });
+  const unavailable = await down.alice.get("/activity");
+  assert.equal(unavailable.status, 503);
+  assert.match((await unavailable.json()).error, /unavailable right now/);
+  await down.alice.addTask("Still works");
+});
+
 test("With a real MongoDB driver pointed at a server that is not there, task writes do not wait for it", async (t) => {
   t.mock.method(console, "error", () => {});
   // Nothing listens on port 1. The driver would keep trying for its whole timeout.
