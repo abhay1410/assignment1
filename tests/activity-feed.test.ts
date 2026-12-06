@@ -252,6 +252,20 @@ test("Without a configured store, or with MongoDB down, GET /activity answers 50
   await down.alice.addTask("Still works");
 });
 
+test("If MongoDB stops answering, GET /activity gives up after 5 seconds with a 503", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const { alice } = await startServer(t, {
+    record: () => new Promise(() => {}),
+    list: () => new Promise(() => {}), // a connection that never answers
+  });
+  const started = performance.now();
+  const response = await alice.get("/activity");
+  const elapsed = performance.now() - started;
+  assert.equal(response.status, 503);
+  assert.match((await response.json()).error, /unavailable right now/);
+  assert.ok(elapsed >= 4_900 && elapsed < 7_000, `answered after ${Math.round(elapsed)} ms`);
+});
+
 test("With a real MongoDB driver pointed at a server that is not there, task writes do not wait for it", async (t) => {
   t.mock.method(console, "error", () => {});
   // Nothing listens on port 1. The driver would keep trying for its whole timeout.

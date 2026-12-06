@@ -5,12 +5,14 @@ import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } f
 import { insertOutboxEvent } from "./activity-outbox.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase, TaskTransaction } from "./database.ts";
 import {
+  activityReadTimeoutMs,
   defaultActivityPageSize,
   InvalidCursorError,
   maxActivityPageSize,
   type ActivityInput,
   type ActivityStore,
   type TaskSnapshot,
+  withinTimeout,
 } from "./activity.ts";
 import { EmbeddingUnavailableError, type Embedder } from "./embeddings.ts";
 import { searchTasks } from "./semantic-search.ts";
@@ -477,7 +479,11 @@ export function createTaskServer(
         }
         try {
           // Larger limits are capped at 50 rather than refused.
-          const page = await activity.list(user.id, { before: query.get("before") ?? undefined, limit: Math.min(limit, maxActivityPageSize) });
+          // If MongoDB stops answering, say so after a few seconds instead of keeping the page waiting.
+          const page = await withinTimeout(
+            activity.list(user.id, { before: query.get("before") ?? undefined, limit: Math.min(limit, maxActivityPageSize) }),
+            activityReadTimeoutMs,
+          );
           sendJson(response, 200, page);
         } catch (error) {
           if (error instanceof InvalidCursorError) {

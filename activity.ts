@@ -62,6 +62,22 @@ function documentId({ at, outboxId }: { at: Date; outboxId?: number }) {
   return outboxId === undefined ? new ObjectId() : outboxDocumentId(outboxId, at);
 }
 
+/**
+ * Rejects if MongoDB has not answered within `ms`. The driver can wait a long time on a connection
+ * that silently stops answering; the feed and the relay would rather fail fast and try again.
+ * (The slow operation may still finish later; nothing here depends on it not.)
+ */
+export function withinTimeout<T>(promise: Promise<T>, ms: number) {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`MongoDB did not answer within ${ms / 1000} s`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** How long GET /activity waits for MongoDB before answering 503. */
+export const activityReadTimeoutMs = 5_000;
+
 export const maxActivityPageSize = 50;
 export const defaultActivityPageSize = 20;
 export const activityRetentionSeconds = 30 * 24 * 60 * 60;

@@ -225,6 +225,30 @@ if (postgresUrl) {
   });
 }
 
+test("A copy that never answers counts as failed, so the relay moves on instead of waiting forever", async () => {
+  const database = useSqliteDatabase(openTaskDatabase(":memory:"));
+  try {
+    const clock = testClock();
+    const { queue, rows } = await setup(database);
+    await queue("Stuck behind a dead connection", clock.now());
+    await queue("Next in line", clock.now());
+    const { store, documents } = switchableStore();
+    const hanging: ActivityStore = { ...store, record: () => new Promise(() => {}) }; // never settles
+    const outbox = createOutboxQueue(database, clock.now);
+
+    assert.equal(await relayNextActivity(outbox, hanging, quiet, 50), true);
+    const [first] = await rows();
+    assert.equal(first.status, "failed");
+    assert.match(String(first.last_error), /did not answer within/);
+
+    // The next row is not held up by the first one.
+    assert.equal(await relayNextActivity(outbox, store, quiet, 50), true);
+    assert.deepEqual(documents.map((document) => "task" in document && document.task.title), ["Next in line"]);
+  } finally {
+    database.close();
+  }
+});
+
 test("The relay loop keeps copying until it is stopped", async () => {
   const database = useSqliteDatabase(openTaskDatabase(":memory:"));
   try {

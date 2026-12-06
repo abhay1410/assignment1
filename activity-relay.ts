@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { activityRetentionSeconds, type ActivityInput, type ActivityStore } from "./activity.ts";
+import { activityRetentionSeconds, withinTimeout, type ActivityInput, type ActivityStore } from "./activity.ts";
 import type { TaskDatabase } from "./database.ts";
 
 // ---- The relay: outbox rows → MongoDB ---------------------------------------------
@@ -97,12 +97,19 @@ export function createOutboxQueue(database: TaskDatabase, now = Date.now) {
 type OutboxQueue = ReturnType<typeof createOutboxQueue>;
 type WorkerLog = Pick<Console, "info" | "error">;
 
+/**
+ * A copy that has not finished by now counts as failed. Without this, a network that silently
+ * drops packets would leave the insert waiting forever, and every event behind it would wait too.
+ * If the slow insert does land later, the retry is ignored as a duplicate.
+ */
+export const copyTimeoutMs = 15_000;
+
 /** Copies one outbox row to the store. Returns false when nothing is waiting. */
-export async function relayNextActivity(queue: OutboxQueue, store: ActivityStore, log: WorkerLog = console) {
+export async function relayNextActivity(queue: OutboxQueue, store: ActivityStore, log: WorkerLog = console, timeoutMs = copyTimeoutMs) {
   const claim = await queue.claim();
   if (!claim) return false;
   try {
-    const stored = await store.record(claim.event, { at: claim.at, outboxId: claim.id });
+    const stored = await withinTimeout(store.record(claim.event, { at: claim.at, outboxId: claim.id }), timeoutMs);
     if (!stored) log.info(`Activity event ${claim.id} was already in MongoDB; marking it done.`);
     await queue.complete(claim);
   } catch (error) {

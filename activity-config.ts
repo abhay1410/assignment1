@@ -19,8 +19,9 @@ function databaseName(url: string) {
  */
 export function openConfiguredActivityStore(url = process.env.MONGODB_URL?.trim()) {
   if (!url) return;
-  // Give up on an unreachable server after 5 s instead of the driver's default 30 s.
-  const client = new MongoClient(url, { serverSelectionTimeoutMS: 5_000, appName: "task-tracker" });
+  // Give up on an unreachable server after 5 s instead of the driver's default 30 s, and on a
+  // connection that stops answering after 10 s (the default is to wait forever).
+  const client = new MongoClient(url, { serverSelectionTimeoutMS: 5_000, socketTimeoutMS: 10_000, appName: "task-tracker" });
   const database = client.db(databaseName(url));
   ensureActivityIndexes(database.collection<ActivityDocument>("activity")).catch((error) => {
     console.error("Could not create the activity indexes. They will be created on the next start.", error instanceof Error ? error.message : error);
