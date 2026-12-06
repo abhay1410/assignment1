@@ -588,7 +588,8 @@ async function loadActivity({ older = false } = {}) {
 /** After a task changes, reload the newest events. The event is written just after the change. */
 function scheduleActivityRefresh() {
   clearTimeout(activityRefreshTimer);
-  activityRefreshTimer = setTimeout(() => loadActivity(), 500);
+  // The worker copies the event to MongoDB within about a second of the change.
+  activityRefreshTimer = setTimeout(() => loadActivity(), 1500);
 }
 
 activityMore.addEventListener("click", () => loadActivity({ older: true }));

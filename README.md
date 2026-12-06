@@ -43,7 +43,7 @@ The image uses Node.js 24 on Debian slim and runs as the unprivileged `node` use
 | `TASKS_CACHE` | Set to `0` to disable the task list cache. The cache is on by default. |
 | `COOKIE_SECURE` | Set to `1` for HTTPS deployments so browsers only send the session cookie over a secure connection. |
 | `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
-| `MONGODB_URL` | MongoDB connection URL for the activity feed. Set it privately in Render; never commit it. Without it the feed is off. |
+| `MONGODB_URL` | MongoDB connection URL for the activity feed. Set it privately in Render; never commit it. The API and the worker both read it: the API queues events in the outbox, the worker copies them. Without it the feed is off. |
 | `MODEL_CACHE_DIR` | Folder for the downloaded search model. Defaults to `~/.cache/task-tracker-models`, outside the repository. |
 
 `GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
@@ -333,17 +333,18 @@ The search query already uses the `<=>` operator with `ORDER BY ... LIMIT`, whic
 
 ## Activity feed
 
-**Recent activity**, under the task list, shows what you did and when: "Created ‘Buy milk’ · 2 minutes ago", "Marked ‘Call the plumber’ done · just now". It refreshes when a task changes, through the same WebSocket as the task list. **Show older** loads more. The events live in MongoDB, a second database next to PostgreSQL or SQLite.
+**Recent activity**, under the task list, shows what you did and when: "Created ‘Buy milk’ · 2 minutes ago", "Marked ‘Call the plumber’ done · just now". It refreshes when a task changes, through the same WebSocket as the task list. **Show older** loads more. The events live in MongoDB, a second database next to PostgreSQL or SQLite. They get there through a **transactional outbox**, so no event is lost when MongoDB is down.
 
 ### Run it locally
 
 ```powershell
 docker run -d --rm --name tracker-mongo -p 127.0.0.1:27017:27017 mongo:8
 $env:MONGODB_URL = 'mongodb://127.0.0.1:27017/tracker'
-npm start
+npm start          # the API: queues events in the outbox
+npm run worker     # in a second terminal: copies them to MongoDB
 ```
 
-The server logs `Activity feed: MongoDB`. Without `MONGODB_URL` it logs `Activity feed: off` and `GET /activity` answers `503`; everything else works as before. [`scripts/mongo-demo.ts`](scripts/mongo-demo.ts) shows documents and BSON types in a throwaway database.
+The server logs `Activity feed: MongoDB` and the worker logs `Activity relay: copying outbox events to MongoDB`. Without the worker, events wait in the outbox and the feed does not update. Without `MONGODB_URL` the server logs `Activity feed: off`, nothing is queued, and `GET /activity` answers `503`; everything else works as before. [`scripts/mongo-demo.ts`](scripts/mongo-demo.ts) shows documents and BSON types in a throwaway database.
 
 ```powershell
 curl.exe --cookie $cookies "$api/activity?limit=2"
@@ -375,7 +376,7 @@ Keeping that write stream in its own database also keeps it off the task databas
 ### Document shape: embedded vs referenced
 
 ```js
-{ _id: ObjectId("6b15…"),          // made by the app; its first 4 bytes are a timestamp
+{ _id: ObjectId("6b15…0000002a"),  // built from the outbox row: its time, then its id (see below)
   userId: 1,                        // referenced
   action: "updated",                // "created" | "updated" | "deleted" | "smart_add"
   taskId: 7,                        // referenced
@@ -389,13 +390,29 @@ A Smart Add batch is one document with `taskIds: [8, 9]` and `tasks: [{…}, {�
 - **Embedded:** the task's title, description, status and reminder at that moment. The feed must still say "Deleted ‘Old idea’" after the row is gone, and "Created ‘Buy milk’" after it was renamed to "Buy oat milk". A reference to the current task would show the new name or nothing. Snapshots are small and never change, which is the classic case for embedding.
 - **Referenced:** `userId` and `taskId`. The feed only needs to know whose event it is. Copying the user's email into every event would leave stale copies behind. `taskId` links to the live task when it still exists, without duplicating it.
 
-### Why the two writes are not one transaction
+### Getting events into MongoDB: the transactional outbox
 
-The task write commits in PostgreSQL first. Then the server sends the activity insert to MongoDB without waiting for it (`recordActivity` in [`app.ts`](app.ts)). If MongoDB is slow or down, the request still answers immediately and the failure is logged. With MongoDB stopped, a task create still returned `201` in 14 ms, and the log showed `Could not record "created" activity … ECONNREFUSED`.
+A task lives in PostgreSQL and its event lives in MongoDB. **They cannot share one transaction.** A PostgreSQL transaction covers only PostgreSQL, and a MongoDB transaction covers only MongoDB. Making both commit or both roll back would need a distributed protocol such as two-phase commit, which adds a round trip to every write and lets the task write fail or hang whenever MongoDB does.
 
-They are not in one transaction because they **cannot** share one. A PostgreSQL transaction covers only PostgreSQL, and a MongoDB transaction covers only MongoDB. Making both commit or both roll back would need a distributed protocol such as two-phase commit, coordinated by something outside both databases. That adds a network round trip to every write, and the task write could then fail or hang whenever MongoDB did. The feed is auxiliary, so it must not be able to break or slow down the thing it describes.
+The first version wrote to MongoDB right after the task committed, without waiting ("fire-and-forget"). It never showed an event for a write that did not happen, but it could **miss** one: with MongoDB down, or the process stopping between the two writes, the event was gone for good. Now the event takes a detour that cannot lose it:
 
-The trade-off is accepted on purpose. Writing after the commit means the feed never shows an event for a task write that did not happen. It can **miss** one, if MongoDB is down or the process stops between the two writes. If the feed had to be complete, the fix would be a transactional **outbox**: insert the event into a PostgreSQL table in the same transaction as the task, and let a worker copy it to MongoDB and retry until it succeeds. That is the same job-queue pattern as Day 7's reminders. You get at-least-once delivery, so the copy must ignore duplicates.
+```
+request ──► PostgreSQL transaction ─────────────┐          worker (activity relay)
+            1. INSERT/UPDATE/DELETE the task      │   ┌──► claim the oldest waiting row
+            2. INSERT the event into               ├───┤   copy it to MongoDB (_id from the row)
+               activity_outbox                    │   └──► mark it done, or retry later
+            COMMIT: both rows, or neither ────────┘
+```
+
+1. **Same transaction.** Every task write also inserts its event into the `activity_outbox` table, inside the same transaction (`addActivityToOutbox` in [`app.ts`](app.ts)). Either both rows commit or neither does: a task change without its event is impossible, and so is an event for a change that rolled back. If the outbox insert fails, the task write fails too and answers `500`; a test drops the table to prove it. The event needs the new task's id, so this uses `withTransaction` ([`database.ts`](database.ts)), which runs queries one after another in one transaction and lets a later query use an earlier one's result. The request never talks to MongoDB, so a MongoDB outage cannot slow it down.
+2. **A worker copies it.** The activity relay ([`activity-relay.ts`](activity-relay.ts)) runs in the worker process next to reminders and embeddings. It is the Day 7 job pattern: claim the oldest waiting row with a claim token (`FOR UPDATE SKIP LOCKED` on PostgreSQL, so two workers never take the same row), copy it, mark it done. A failed copy waits 10 s, 20 s, 40 s, 80 s, 160 s, then every 5 minutes. Unlike a reminder it never becomes `dead`: an event is as correct an hour late as on time, and dropping it is the bug the outbox exists to fix. If the worker dies mid-copy, its claim runs out after a minute and the row is taken again.
+3. **The copy ignores duplicates.** That retry means **at-least-once** delivery: a worker that copied a row and crashed before marking it done will copy it again. So the MongoDB `_id` is not random but built from the row: an ObjectId's first 4 bytes are the event's time in seconds, and the other 8 hold the outbox id (`outboxDocumentId` in [`activity.ts`](activity.ts)). The same row always gives the same `_id`, MongoDB refuses a second document with it (error 11000), and `record()` treats that as "already there". `_id` is unique from the first document on, so this needs no extra index. The event keeps the time of the task write, not of the copy, so an event copied late still sorts where it belongs.
+
+The outbox has its own table instead of reusing `jobs` because `jobs.task_id` must point at an existing task, and a "deleted" event's task is gone while a Smart Add event covers several. Copied rows are deleted after a day; rows still waiting after 30 days are deleted too, since MongoDB's TTL would expire them on arrival. Outbox ids are only unique within one task database, so two environments must never share one MongoDB database.
+
+**Tested with MongoDB paused** (`docker pause tracker-mongo`, which makes it hang rather than refuse): a task create still answered `201` in 9 ms. The worker logged the copy failing twice and the retry times, and once MongoDB was back it logged `Activity event 5 was already in MongoDB; marking it done`: an earlier, slow insert had landed after all, and the retry was recognised as a duplicate. The event appeared in the feed with its original time. That run also showed why every MongoDB call now has a time limit: a connection that silently stops answering made the insert wait indefinitely, and `GET /activity` took 45 s to fail. The client now closes a silent connection after 10 s (`socketTimeoutMS`), the relay gives up on a copy after 15 s and moves on, and the feed answers `503` after 5 s.
+
+What the outbox costs: one more row per task write in the task database, a worker that must be running for the feed to update, and events arriving about a second after the change instead of at once (the page reloads the feed 1.5 s after a change for that reason). In exchange the feed is complete.
 
 ### Cursor pagination, not offset
 
@@ -422,10 +439,10 @@ The tasks themselves. A task belongs to a user, has jobs and notifications that 
 2. Under **Database Access**, add a database user with a generated password.
 3. Under **Network Access**, allow `0.0.0.0/0`. Render's Free plan has no fixed outbound IP address, so Atlas cannot list it. The strong password and TLS then protect the database.
 4. Choose **Connect → Drivers** and copy the `mongodb+srv://…` string. Add the database name before the `?`, for example `…mongodb.net/tracker?retryWrites=true&w=majority`.
-5. In Render, add it as the `MONGODB_URL` secret on the tracker service and redeploy. The log shows `Activity feed: MongoDB`, and the indexes are created on that first start.
+5. In Render, add it as the `MONGODB_URL` secret on the tracker service and redeploy. The log shows `Activity feed: MongoDB` from the API and `Activity relay: copying outbox events to MongoDB` from the worker, and the indexes are created on that first start.
 
 ## Run the tests
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.
 
-Activity tests run against an in-memory fake store that follows the same rules as MongoDB. Set `$env:TEST_MONGODB_URL = 'mongodb://127.0.0.1:27017'` to run the same tests against real MongoDB as well, including the index checks. Each test uses its own throwaway database.
+Activity tests run against an in-memory fake store that follows the same rules as MongoDB. The outbox and relay tests run on SQLite, and on PostgreSQL when `TEST_DATABASE_URL` is set; each of those creates its own scratch database ([`tests/scratch-postgres.ts`](tests/scratch-postgres.ts)), because test files run at the same time and one file's schema setup can deadlock with another file's queries in a shared database. Set `$env:TEST_MONGODB_URL = 'mongodb://127.0.0.1:27017'` to run the same tests against real MongoDB as well, including the index checks. Each test uses its own throwaway database.
