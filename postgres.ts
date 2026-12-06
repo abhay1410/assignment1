@@ -1,4 +1,5 @@
 import { Pool } from "pg";
+import { activityOutboxSchema } from "./activity-outbox.ts";
 import type { TaskDatabase } from "./database.ts";
 import { postgresEmbeddingSchema } from "./embedding-schema.ts";
 import { embeddingDimensions } from "./embeddings.ts";
@@ -36,6 +37,7 @@ const schema = [
   "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS claim_token TEXT",
   "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS claimed_until TEXT",
   ...reminderDeliverySchema,
+  ...activityOutboxSchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
   ...postgresReminderTriggers,
   ...postgresEmbeddingSchema,
 ];
@@ -51,16 +53,21 @@ export async function openPostgresDatabase(connectionString: string): Promise<Ta
       return result.rows;
     },
     async transaction(statements) {
+      return database.withTransaction(async (tx) => {
+        const results = [];
+        for (const { sql, values } of statements) results.push(await tx.query(sql, values));
+        return results;
+      });
+    },
+    async withTransaction(work) {
+      // One connection from the pool for the whole transaction: BEGIN, the work, COMMIT.
       const client = await pool.connect();
       let discardClient = false;
       try {
         await client.query("BEGIN");
-        const results = [];
-        for (const { sql, values } of statements) {
-          results.push((await client.query(sql, values)).rows);
-        }
+        const result = await work({ query: async (sql, values) => (await client.query(sql, values)).rows });
         await client.query("COMMIT");
-        return results;
+        return result;
       } catch (error) {
         try {
           await client.query("ROLLBACK");

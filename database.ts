@@ -1,4 +1,5 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { activityOutboxSchema } from "./activity-outbox.ts";
 import { embeddingJobIndex, sqliteEmbeddingBackfill, sqliteEmbeddingTriggers } from "./embedding-schema.ts";
 import { reminderDeliverySchema, reminderJobSchema, sqliteReminderTriggers } from "./reminder-schema.ts";
 
@@ -6,10 +7,20 @@ export type SqlValue = string | number | null;
 export type DatabaseRow = Record<string, unknown>;
 export type SqlStatement = { sql: string; values?: SqlValue[] };
 
+/** The queries you can run inside `withTransaction`: they all belong to the same transaction. */
+export type TaskTransaction = { query(sql: string, values?: SqlValue[]): Promise<DatabaseRow[]> };
+
 export interface TaskDatabase {
   readonly dialect: "sqlite" | "postgres";
   query(sql: string, values?: SqlValue[]): Promise<DatabaseRow[]>;
+  /** Runs a fixed list of statements in one transaction. */
   transaction(statements: SqlStatement[]): Promise<DatabaseRow[][]>;
+  /**
+   * Runs `work` in one transaction, so a later query can use an earlier one's result (for
+   * example the id of the task just inserted). Everything commits together when `work`
+   * finishes, or is rolled back if it throws. Inside `work`, use only `tx`, never `database`.
+   */
+  withTransaction<T>(work: (tx: TaskTransaction) => Promise<T>): Promise<T>;
   close(): void | Promise<void>;
 }
 
@@ -43,13 +54,43 @@ export function useSqliteDatabase(database: DatabaseSync): TaskDatabase {
     return statement.all(parameters);
   }
 
+  // SQLite has one connection, so a transaction is open for everyone using it. `withTransaction`
+  // calls run one after another, and a query from outside an open one is refused instead of
+  // silently becoming part of it. (SQLite queries here finish immediately, so as long as `work`
+  // only awaits `tx`, nothing else can run in between.)
+  let insideTransaction = false;
+  let previousTransaction: Promise<unknown> = Promise.resolve();
+  function refuseInsideTransaction() {
+    if (insideTransaction) throw new Error("A query ran outside the open transaction. Use the transaction's own query().");
+  }
+
   return {
     dialect: "sqlite",
     async query(sql, values) {
+      refuseInsideTransaction();
       return query(sql, values);
     },
     async transaction(statements) {
+      refuseInsideTransaction();
       return runTaskTransaction(database, () => statements.map(({ sql, values }) => query(sql, values)));
+    },
+    withTransaction(work) {
+      const run = previousTransaction.then(async () => {
+        database.exec("BEGIN IMMEDIATE");
+        insideTransaction = true;
+        try {
+          const result = await work({ query: async (sql, values) => query(sql, values) });
+          database.exec("COMMIT");
+          return result;
+        } catch (error) {
+          if (database.isTransaction) database.exec("ROLLBACK");
+          throw error;
+        } finally {
+          insideTransaction = false;
+        }
+      });
+      previousTransaction = run.catch(() => {});
+      return run;
     },
     close() {
       database.close();
@@ -119,6 +160,7 @@ export function openTaskDatabase(path: string | URL) {
         if (!jobColumns.some((column) => column.name === name)) database.exec(`ALTER TABLE jobs ADD COLUMN ${name} TEXT`);
       }
       for (const sql of reminderDeliverySchema) database.exec(sql);
+      for (const sql of activityOutboxSchema("INTEGER PRIMARY KEY AUTOINCREMENT")) database.exec(sql);
       database.exec(sqliteReminderTriggers);
       database.exec(embeddingJobIndex);
       database.exec(sqliteEmbeddingTriggers);
