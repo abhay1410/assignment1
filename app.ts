@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import type { DatabaseRow, TaskDatabase } from "./database.ts";
+import type { ActivityInput, ActivityStore, TaskSnapshot } from "./activity.ts";
 import { EmbeddingUnavailableError, type Embedder } from "./embeddings.ts";
 import { searchTasks } from "./semantic-search.ts";
 import { createSessionStore } from "./sessions.ts";
@@ -62,6 +63,26 @@ function sendMethodNotAllowed(response: ServerResponse, allow: string) {
 function formatTask({ ai_generated, remind_at, ...task }: Record<string, unknown>) {
   if (typeof remind_at === "string") task.remind_at = remind_at;
   return ai_generated === 1 ? { ...task, source: "smart_add" } : task;
+}
+
+/** The copy of a task that goes inside an activity document. */
+function taskSnapshot(task: Record<string, unknown>): TaskSnapshot {
+  return {
+    title: String(task.title),
+    description: task.description === null || task.description === undefined ? null : String(task.description),
+    status: String(task.status),
+    ...(typeof task.remind_at === "string" ? { remind_at: task.remind_at } : {}),
+  };
+}
+
+/** Which fields a PUT or PATCH asked to change, for the activity feed. */
+function changedFields(changes: { title?: unknown; description?: unknown; status?: unknown; remindAt?: unknown }) {
+  const fields: string[] = [];
+  if (changes.title !== undefined) fields.push("title");
+  if (changes.description !== undefined) fields.push("description");
+  if (changes.status !== undefined) fields.push("status");
+  if (changes.remindAt !== undefined) fields.push("remind_at");
+  return fields;
 }
 
 function sendTask(response: ServerResponse, task: DatabaseRow | undefined) {
@@ -230,7 +251,9 @@ export function createTaskServer(
   database: TaskDatabase,
   parseTask?: TaskParser,
   secureCookies = false,
-  { cacheEnabled = true, heartbeatMs, embedder }: { cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder } = {},
+  { cacheEnabled = true, heartbeatMs, embedder, activity }: {
+    cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder; activity?: ActivityStore;
+  } = {},
 ) {
   const accounts = createAccountStore(database);
   const loginRetryAfter = createLoginRateLimiter();
@@ -278,9 +301,24 @@ export function createTaskServer(
     for (const task of tasks) taskSockets.broadcast(userId, action, task);
   }
 
-  function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined) {
+  /**
+   * Appends an event to the activity feed AFTER the task write has committed, without waiting.
+   * "Fire-and-forget": the response does not wait for MongoDB, and if MongoDB is down the task
+   * is still saved; the failure is only logged. The feed is a side record, not the source of truth.
+   */
+  function recordActivity(input: ActivityInput) {
+    if (!activity) return;
+    activity.record(input).catch((error) => {
+      console.error(`Could not record "${input.action}" activity for user ${input.userId}.`, error instanceof Error ? error.message : error);
+    });
+  }
+
+  function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined, changes: string[]) {
     const task = row && formatTask(row);
-    if (task) recordTaskChanges(userId, "updated", [task]);
+    if (task) {
+      recordTaskChanges(userId, "updated", [task]);
+      recordActivity({ action: "updated", userId, taskId: Number(task.id), task: taskSnapshot(task), changes });
+    }
     sendTask(response, task);
   }
 
@@ -480,6 +518,7 @@ export function createTaskServer(
             })));
             const saved = results.map(([task]) => formatCreatedTask(task));
             recordTaskChanges(userId, "created", saved);
+            recordActivity({ action: "smart_add", userId, taskIds: saved.map((task) => Number(task.id)), tasks: saved.map(taskSnapshot) });
             return saved;
           });
           if (!tasks) {
@@ -503,6 +542,7 @@ export function createTaskServer(
         const [row] = await database.query(insertTask, [userId, input.title, input.description, input.status, 0, input.remindAt ?? null]);
         const task = formatCreatedTask(row);
         recordTaskChanges(userId, "created", [task]);
+        recordActivity({ action: "created", userId, taskId: Number(task.id), task: taskSnapshot(task) });
         response.setHeader("Location", `/tasks/${task.id}`);
         sendJson(response, 201, task);
         return;
@@ -587,7 +627,7 @@ export function createTaskServer(
               input.title, input.description, input.status, id, userId,
               input.remindAt === undefined ? 0 : 1, input.remindAt ?? null,
             ]);
-            sendUpdatedTask(response, userId, task);
+            sendUpdatedTask(response, userId, task, changedFields(input));
           }
           return;
         }
@@ -616,7 +656,7 @@ export function createTaskServer(
             remindAt === undefined ? 0 : 1,
             remindAt ?? null,
           ]);
-          sendUpdatedTask(response, userId, task);
+          sendUpdatedTask(response, userId, task, changedFields(changes));
           return;
         }
         case "DELETE": {
@@ -625,7 +665,9 @@ export function createTaskServer(
             sendJson(response, 404, taskNotFound);
             return;
           }
-          recordTaskChanges(userId, "deleted", [formatTask(deleted)]);
+          const task = formatTask(deleted);
+          recordTaskChanges(userId, "deleted", [task]);
+          recordActivity({ action: "deleted", userId, taskId: Number(task.id), task: taskSnapshot(task) });
           response.statusCode = 204;
           response.end();
           return;
