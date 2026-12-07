@@ -219,3 +219,18 @@ test("The address table stores a hash, never the address, and old rows are purge
     database.close();
   }
 });
+
+test("Behind a proxy, login attempts are limited per caller, not for everyone at once", async (t) => {
+  const { baseUrl } = await startApiServer(t, undefined, undefined, { trustProxyHops: 1 });
+  const login = (forwardedFor: string) => fetch(`${baseUrl}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Forwarded-For": forwardedFor },
+    body: JSON.stringify({ email: "nobody@example.com", password: "wrong-password" }),
+  }).then(async (response) => { await response.body?.cancel(); return response.status; });
+
+  for (let n = 1; n <= 5; n++) assert.equal(await login("203.0.113.9"), 401, `attempt ${n}`);
+  assert.equal(await login("203.0.113.9"), 429, "the sixth try from the same caller waits");
+  assert.equal(await login("198.51.100.1, 203.0.113.9"), 429, "a made-up first entry does not help");
+  // Before this fix every caller shared the proxy's address, so this person was blocked too.
+  assert.equal(await login("198.51.100.1"), 401, "someone else can still sign in");
+});

@@ -439,7 +439,8 @@ export function createTaskServer(
           return;
         }
         if (path === "/auth/login") {
-          const retryAfter = loginRetryAfter(request.socket.remoteAddress ?? "unknown");
+          // Per caller: behind Render every socket is the proxy's, so use the forwarded address.
+          const retryAfter = loginRetryAfter(clientAddress(request, trustProxyHops));
           if (retryAfter > 0) {
             response.setHeader("Retry-After", retryAfter);
             sendJson(response, 429, { error: "Too many login attempts. Try again shortly." });
