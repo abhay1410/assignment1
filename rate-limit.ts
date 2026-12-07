@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
+import { usageDay } from "./api-keys.ts";
 import type { TaskDatabase } from "./database.ts";
 
 // ---- Token bucket rate limiting ----------------------------------------------------------
@@ -78,6 +82,86 @@ export async function chargeApiKey(database: TaskDatabase, keyId: number, nowMs:
         WHERE id = $1`,
       [keyId, tokens, nowMs, new Date(nowMs).toISOString()],
     );
+    // And today's row for GET /api/v1/usage: made by the first call of the day, then counted up.
+    await tx.query(
+      `INSERT INTO api_key_usage (key_id, day, request_count) VALUES ($1, $2, 1)
+        ON CONFLICT (key_id, day) DO UPDATE SET request_count = api_key_usage.request_count + 1`,
+      [keyId, usageDay(nowMs)],
+    );
     return result;
   });
+}
+
+// ---- The second limit: per IP address -------------------------------------------------------
+// The key limit has a gap: keys are free. Someone who wants more than 60 a minute can mint ten
+// keys and get 600. And a flood of requests with made-up keys never reaches a key's bucket at
+// all, yet each one costs a database lookup. So every /api/v1 request also takes a token from
+// a bucket for the address it came from, checked BEFORE the key is even looked up.
+//
+// It is looser than the key limit (120 a minute, bursts of 20), so one person running two
+// scripts on one machine never notices it. It is a backstop, not the main limit: many people
+// can share one address (an office, a university, a phone network), so it cannot be strict.
+
+export const addressRateLimitPolicy = {
+  capacity: 20,
+  refillPerSecond: 2,
+};
+
+/**
+ * The caller's address. Behind a proxy (Render's load balancer) the socket's address is the
+ * proxy's, and the real one is in X-Forwarded-For. Anyone can send that header, so we only
+ * trust the entries our own proxies appended: the last `trustedHops` of them. With 0 (the
+ * default, for running locally) the header is ignored.
+ */
+export function clientAddress(request: IncomingMessage, trustedHops: number) {
+  const socketAddress = request.socket.remoteAddress ?? "unknown";
+  if (trustedHops <= 0) return socketAddress;
+  const header = request.headers["x-forwarded-for"];
+  const chain = (Array.isArray(header) ? header.join(",") : header ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  return chain[chain.length - trustedHops] ?? socketAddress;
+}
+
+/** The address is stored hashed: the table only needs to tell callers apart, not know who they are. */
+function addressBucketName(address: string) {
+  return "ip:" + createHash("sha256").update(address).digest("hex");
+}
+
+export async function chargeAddress(database: TaskDatabase, address: string, nowMs: number, policy = addressRateLimitPolicy) {
+  const name = addressBucketName(address);
+  const lock = database.dialect === "postgres" ? "FOR UPDATE" : "";
+  return database.withTransaction(async (tx) => {
+    // Make sure the row exists first (a full bucket), so that on PostgreSQL there is always a
+    // row to lock, even for the very first two requests from an address arriving together.
+    await tx.query(
+      "INSERT INTO rate_limit_buckets (name, tokens, updated_ms) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING",
+      [name, policy.capacity, nowMs]);
+    const [row] = await tx.query(`SELECT tokens, updated_ms FROM rate_limit_buckets WHERE name = $1 ${lock}`, [name]);
+    const { tokens, result } = takeToken(Number(row.tokens), Number(row.updated_ms), nowMs, policy);
+    await tx.query("UPDATE rate_limit_buckets SET tokens = $2, updated_ms = $3 WHERE name = $1", [name, tokens, nowMs]);
+    return result;
+  });
+}
+
+/**
+ * Housekeeping, run by the worker: a bucket untouched long enough to be full again is the same
+ * as no row at all, so it is deleted. (The address table stays small: only recent callers.)
+ * Daily usage older than 30 days is dropped too; /api/v1/usage only shows a week.
+ */
+export async function purgeRateLimitRows(database: TaskDatabase, nowMs: number, policy = addressRateLimitPolicy) {
+  const fullAfterMs = (policy.capacity / policy.refillPerSecond) * 1000;
+  const buckets = await database.query("DELETE FROM rate_limit_buckets WHERE updated_ms <= $1 RETURNING name", [nowMs - fullAfterMs]);
+  const usage = await database.query("DELETE FROM api_key_usage WHERE day < $1 RETURNING key_id", [usageDay(nowMs - 30 * 86_400_000)]);
+  return { buckets: buckets.length, usageDays: usage.length };
+}
+
+/** The worker loop around purgeRateLimitRows: every 10 minutes until shut down. */
+export async function runRateLimitJanitor(database: TaskDatabase, signal: AbortSignal, everyMs = 10 * 60_000) {
+  while (!signal.aborted) {
+    try {
+      await purgeRateLimitRows(database, Date.now());
+    } catch (error) {
+      console.error("Could not purge old rate limit rows:", error instanceof Error ? error.message : error);
+    }
+    await sleep(everyMs, undefined, { signal }).catch(() => {});
+  }
 }

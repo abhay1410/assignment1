@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
-import { chargeApiKey, rateLimitPolicy } from "./rate-limit.ts";
+import { chargeAddress, chargeApiKey, clientAddress, rateLimitPolicy } from "./rate-limit.ts";
 import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
 import { insertOutboxEvent } from "./activity-outbox.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase, TaskTransaction } from "./database.ts";
@@ -286,10 +286,12 @@ export function createTaskServer(
   database: TaskDatabase,
   parseTask?: TaskParser,
   secureCookies = false,
-  { cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now }: {
+  { cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now, trustProxyHops = 0 }: {
     cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder; activity?: ActivityStore;
     /** The clock for API keys (expiry, rate limits). Tests pass their own. */
     now?: () => number;
+    /** How many proxies in front of the app append to X-Forwarded-For. 0 (local) ignores the header. */
+    trustProxyHops?: number;
   } = {},
 ) {
   const accounts = createAccountStore(database);
@@ -489,11 +491,12 @@ export function createTaskServer(
       }
       // Managing API keys needs a signed-in person, never another API key: a leaked key
       // must not be able to mint itself fresh ones.
-      const keyPath = /^\/api\/keys(?:\/([1-9]\d{0,15}))?$/.exec(path);
+      const keyPath = /^\/api\/keys(?:\/([1-9]\d{0,15})(\/rotate)?)?$/.exec(path);
       if (keyPath) {
         response.setHeader("Cache-Control", "no-store");
         const keyId = keyPath[1] === undefined ? undefined : Number(keyPath[1]);
-        const allowed = keyId === undefined ? "GET, HEAD, POST" : "DELETE";
+        const rotating = keyPath[2] !== undefined;
+        const allowed = rotating ? "POST" : keyId === undefined ? "GET, HEAD, POST" : "DELETE";
         if (!allowed.split(", ").includes(request.method ?? "")) {
           sendMethodNotAllowed(response, allowed);
           return;
@@ -501,6 +504,18 @@ export function createTaskServer(
         const user = await sessions.currentUser(request);
         if (typeof user?.id !== "number") {
           sendJson(response, 401, { error: "Sign in to manage API keys. API keys cannot manage keys." });
+          return;
+        }
+        if (keyId !== undefined && rotating) {
+          const rotated = await apiKeys.rotate(user.id, keyId);
+          if (rotated === "not_found") {
+            sendJson(response, 404, { error: "API key not found" });
+          } else if (rotated === "not_active") {
+            sendJson(response, 409, { error: "Only an active key that has not been rotated already can be rotated." });
+          } else {
+            response.setHeader("Location", `/api/keys/${rotated.id}`);
+            sendJson(response, 201, rotated);
+          }
           return;
         }
         if (keyId !== undefined) {
@@ -630,8 +645,18 @@ export function createTaskServer(
         response.setHeader("Cache-Control", "no-store");
         response.setHeader("Request-Id", randomUUID());
         const apiPath = path.slice("/api/v1".length);
-        if (apiPath !== "/tasks" && !/^\/tasks\/[1-9]\d*$/.test(apiPath)) {
+        if (apiPath !== "/tasks" && apiPath !== "/usage" && !/^\/tasks\/[1-9]\d*$/.test(apiPath)) {
           sendJson(response, 404, { error: `No such endpoint: ${request.method} ${path}` });
+          return;
+        }
+        // The backstop limit per address, before anything else: it also covers made-up keys.
+        const byAddress = await chargeAddress(database, clientAddress(request, trustProxyHops), now());
+        if (!byAddress.allowed) {
+          response.setHeader("Retry-After", byAddress.retryAfterSeconds);
+          sendJson(response, 429, {
+            error: `Too many requests from your network address. Try again in ${byAddress.retryAfterSeconds} s.`,
+            code: "ip_rate_limited",
+          });
           return;
         }
         apiCaller = await authenticateApiRequest(request, response);
@@ -651,6 +676,15 @@ export function createTaskServer(
             });
             return;
           }
+        }
+        // Your own usage needs no scope: any working key (or the session) may see its owner's numbers.
+        if (apiPath === "/usage") {
+          if (request.method !== "GET" && request.method !== "HEAD") {
+            sendMethodNotAllowed(response, "GET, HEAD");
+            return;
+          }
+          sendJson(response, 200, await apiKeys.usage(apiCaller.userId));
+          return;
         }
         // Least privilege, checked here for every route: reading needs tasks:read, changing needs tasks:write.
         const needed = request.method === "GET" || request.method === "HEAD" ? "tasks:read" : "tasks:write";

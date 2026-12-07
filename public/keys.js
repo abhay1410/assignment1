@@ -7,6 +7,7 @@ const expirySelect = document.querySelector("#key-expiry");
 const createButton = form.querySelector("button[type=submit]");
 const formError = document.querySelector("#form-error");
 const newKey = document.querySelector("#new-key");
+const newKeyHeading = document.querySelector("#new-key-heading");
 const newKeyValue = document.querySelector("#new-key-value");
 const copyButton = document.querySelector("#copy-key");
 const copyStatus = document.querySelector("#copy-status");
@@ -60,7 +61,8 @@ function timeAgo(iso) {
 
 function keyStatus(key) {
   if (key.revoked_at) return { label: "Revoked", tone: "revoked" };
-  if (key.expires_at && Date.parse(key.expires_at) <= Date.now()) return { label: "Expired", tone: "revoked" };
+  if (key.expires_at && Date.parse(key.expires_at) <= Date.now()) return { label: key.replaced_by ? "Rotated" : "Expired", tone: "revoked" };
+  if (key.replaced_by) return { label: `Rotated · works until ${dateTimeFormat.format(new Date(key.expires_at))}`, tone: "retiring" };
   return { label: key.expires_at ? `Expires ${dateFormat.format(new Date(key.expires_at))}` : "Never expires", tone: "active" };
 }
 
@@ -119,7 +121,7 @@ function renderKey(key) {
   badge.className = `key-status ${status.tone}`;
   badge.textContent = status.label;
   actions.append(badge);
-  if (!key.revoked_at) actions.append(revokeControls(key, badge));
+  actions.append(keyControls(key, badge));
   cell(row, actions);
   return row;
 }
@@ -133,26 +135,76 @@ function button(text, className, label) {
   return element;
 }
 
-/** "Revoke", then an inline "Yes, revoke / Cancel": revoking cannot be undone, so it takes two clicks. */
-function revokeControls(key, badge) {
+/**
+ * The row's buttons. Rotate and Revoke each take two clicks ("Rotate", then "Yes, rotate" or
+ * Cancel), because both change what a running program can do: revoking stops the key at once,
+ * rotating gives it 24 more hours.
+ */
+function keyControls(key, badge) {
   const box = document.createElement("div");
   box.className = "key-actions";
-  const revoke = button("Revoke", "text-button delete-button", `Revoke ${key.name}`);
-  const confirmButton = button("Yes, revoke", "text-button danger-button", `Yes, revoke ${key.name}`);
   const cancel = button("Cancel", "text-button");
-  const showConfirm = (asking) => {
-    revoke.hidden = asking;
-    confirmButton.hidden = !asking;
+  const actions = [];
+  if (!key.revoked_at && !key.replaced_by && keyStatus(key).tone === "active") {
+    actions.push({
+      start: button("Rotate", "text-button", `Rotate ${key.name}`),
+      confirm: button("Yes, rotate", "text-button danger-button", `Yes, rotate ${key.name}`),
+      warning: "You get a new key; this one keeps working for 24 hours.",
+      run: (confirmButton) => rotateKey(key, confirmButton),
+    });
+  }
+  if (!key.revoked_at) {
+    actions.push({
+      start: button("Revoke", "text-button delete-button", `Revoke ${key.name}`),
+      confirm: button("Yes, revoke", "text-button danger-button", `Yes, revoke ${key.name}`),
+      warning: "Anything using it stops at once.",
+      run: (confirmButton) => revokeKey(key, confirmButton),
+    });
+  }
+  if (actions.length === 0) return box;
+
+  const show = (asking) => {
+    for (const action of actions) {
+      action.start.hidden = Boolean(asking);
+      action.confirm.hidden = action !== asking;
+    }
     cancel.hidden = !asking;
-    badge.textContent = asking ? "Anything using it stops at once." : keyStatus(key).label;
-    (asking ? cancel : revoke).focus();
+    badge.textContent = asking ? asking.warning : keyStatus(key).label;
+    (asking ? cancel : actions[0].start).focus();
   };
-  confirmButton.hidden = cancel.hidden = true;
-  revoke.addEventListener("click", () => showConfirm(true));
-  cancel.addEventListener("click", () => showConfirm(false));
-  confirmButton.addEventListener("click", () => revokeKey(key, confirmButton));
-  box.append(revoke, confirmButton, cancel);
+  for (const action of actions) {
+    action.confirm.hidden = true;
+    action.start.addEventListener("click", () => show(action));
+    action.confirm.addEventListener("click", () => action.run(action.confirm));
+    box.append(action.start, action.confirm);
+  }
+  cancel.hidden = true;
+  cancel.addEventListener("click", () => show(null));
+  box.append(cancel);
   return box;
+}
+
+/** Shows a just-made key in the "copy it now" box. */
+function showNewKey(created, heading) {
+  form.hidden = true;
+  newKeyHeading.textContent = heading;
+  newKeyValue.value = created.key;
+  copyStatus.textContent = "";
+  newKey.hidden = false;
+  newKeyValue.focus();
+  newKeyValue.select();
+}
+
+async function rotateKey(key, button) {
+  button.disabled = true;
+  try {
+    const created = await requestKeys(`/api/keys/${key.id}/rotate`, { method: "POST" });
+    showNewKey(created, `Copy the new key for "${key.name}"`);
+    await loadKeys();
+  } catch (error) {
+    showMessage(listError, `Could not rotate the key. ${error.message}`);
+    button.disabled = false;
+  }
 }
 
 async function loadKeys() {
@@ -199,12 +251,7 @@ form.addEventListener("submit", async (event) => {
   try {
     const created = await requestKeys("/api/keys", { method: "POST", body: { name, scopes, expires_at } });
     form.reset();
-    form.hidden = true;
-    newKeyValue.value = created.key;
-    copyStatus.textContent = "";
-    newKey.hidden = false;
-    newKeyValue.focus();
-    newKeyValue.select();
+    showNewKey(created, "Copy your new key now");
     await loadKeys();
   } catch (error) {
     showMessage(formError, error.message);

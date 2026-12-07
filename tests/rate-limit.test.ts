@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openTaskDatabase, useSqliteDatabase, type TaskDatabase } from "../database.ts";
 import { openPostgresDatabase } from "../postgres.ts";
-import { chargeApiKey, takeToken } from "../rate-limit.ts";
+import type { IncomingMessage } from "node:http";
+import { chargeAddress, chargeApiKey, clientAddress, purgeRateLimitRows, takeToken } from "../rate-limit.ts";
 import { startApiServer, testClock } from "./api-helpers.ts";
 import { createScratchPostgres } from "./scratch-postgres.ts";
 
@@ -118,6 +119,9 @@ test("Requests at the same moment cannot share the last token (SQLite, and Postg
     assert.equal(results.filter((result) => result.allowed).length, 10);
     const [row] = await database.query("SELECT request_count FROM api_keys WHERE id = $1", [key.id]);
     assert.equal(Number(row.request_count), 25);
+    // The address bucket's row does not exist yet when these arrive together: still exactly 20.
+    const byAddress = await Promise.all(Array.from({ length: 30 }, () => chargeAddress(database, "203.0.113.50", 1_000)));
+    assert.equal(byAddress.filter((result) => result.allowed).length, 20);
   }
 
   const sqlite = useSqliteDatabase(openTaskDatabase(":memory:"));
@@ -134,5 +138,84 @@ test("Requests at the same moment cannot share the last token (SQLite, and Postg
   } finally {
     await postgres.close();
     await scratch.drop();
+  }
+});
+
+// ---- The second limit, per address ----
+
+function fakeRequest(remoteAddress: string, forwardedFor?: string) {
+  return { socket: { remoteAddress }, headers: forwardedFor === undefined ? {} : { "x-forwarded-for": forwardedFor } } as unknown as IncomingMessage;
+}
+
+test("The caller's address: X-Forwarded-For only counts the entries our own proxies added", () => {
+  assert.equal(clientAddress(fakeRequest("10.0.0.1", "203.0.113.9"), 0), "10.0.0.1", "with no proxy, the header is ignored");
+  assert.equal(clientAddress(fakeRequest("10.0.0.1", "203.0.113.9"), 1), "203.0.113.9");
+  // A client can put anything in the header; the proxy appends the real address at the end.
+  assert.equal(clientAddress(fakeRequest("10.0.0.1", "1.1.1.1, 203.0.113.9"), 1), "203.0.113.9", "a spoofed first entry is ignored");
+  assert.equal(clientAddress(fakeRequest("10.0.0.1", "203.0.113.9, 10.0.0.7"), 2), "203.0.113.9", "two proxies");
+  assert.equal(clientAddress(fakeRequest("10.0.0.1"), 1), "10.0.0.1", "no header at all: the socket");
+});
+
+test("One address gets 20 quick requests, bad keys included; another address is unaffected", async (t) => {
+  const clock = testClock();
+  const { withKey } = await startApiServer(t, clock.now, undefined, { trustProxyHops: 1 });
+  const madeUp = "tk_live_" + "x".repeat(43);
+  const from = (address: string) => ({ "X-Forwarded-For": address });
+
+  for (let n = 1; n <= 20; n++) {
+    const response = await withKey(madeUp, "GET", "/api/v1/tasks", undefined, from("203.0.113.9"));
+    await response.body?.cancel();
+    assert.equal(response.status, 401, `guess ${n} is let through to be refused`);
+  }
+  const blocked = await withKey(madeUp, "GET", "/api/v1/tasks", undefined, from("203.0.113.9"));
+  assert.deepEqual([blocked.status, blocked.headers.get("retry-after")], [429, "1"]);
+  assert.deepEqual((await blocked.json()).error, {
+    type: "rate_limit_error", code: "ip_rate_limited", message: "Too many requests from your network address. Try again in 1 s.",
+  });
+  const spoofed = await withKey(madeUp, "GET", "/api/v1/tasks", undefined, from("198.51.100.1, 203.0.113.9"));
+  await spoofed.body?.cancel();
+  assert.equal(spoofed.status, 429, "putting another address first does not help");
+
+  const elsewhere = await withKey(madeUp, "GET", "/api/v1/tasks", undefined, from("198.51.100.1"));
+  await elsewhere.body?.cancel();
+  assert.equal(elsewhere.status, 401, "a different address has its own bucket");
+
+  clock.advance(1_000); // 2 tokens a second
+  for (const expected of [401, 401, 429]) {
+    const response = await withKey(madeUp, "GET", "/api/v1/tasks", undefined, from("203.0.113.9"));
+    await response.body?.cancel();
+    assert.equal(response.status, expected);
+  }
+});
+
+test("Minting more keys does not get around the limit: three keys from one machine still get 20, not 30", async (t) => {
+  const { signIn, withKey } = await startApiServer(t);
+  const alice = signIn("alice@example.com");
+  const keys = [await alice.mintKey(), await alice.mintKey(), await alice.mintKey()];
+  const statuses: number[] = [];
+  for (const { key } of keys) {
+    for (let n = 0; n < 10; n++) {
+      const response = await withKey(key, "GET", "/api/v1/tasks");
+      await response.body?.cancel();
+      statuses.push(response.status);
+    }
+  }
+  assert.deepEqual(statuses, [...Array(20).fill(200), ...Array(10).fill(429)]);
+});
+
+test("The address table stores a hash, never the address, and old rows are purged", async () => {
+  const database = useSqliteDatabase(openTaskDatabase(":memory:"));
+  try {
+    await chargeAddress(database, "203.0.113.9", 0);
+    await chargeAddress(database, "198.51.100.1", 9_000);
+    const names = (await database.query("SELECT name FROM rate_limit_buckets")).map((row) => String(row.name));
+    assert.equal(names.length, 2);
+    for (const name of names) assert.match(name, /^ip:[0-9a-f]{64}$/);
+
+    // 20 tokens at 2 a second: a bucket untouched for 10 s is full again, so its row can go.
+    assert.deepEqual(await purgeRateLimitRows(database, 10_000), { buckets: 1, usageDays: 0 });
+    assert.equal((await database.query("SELECT count(*) AS n FROM rate_limit_buckets"))[0].n, 1);
+  } finally {
+    database.close();
   }
 });

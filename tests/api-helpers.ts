@@ -16,9 +16,11 @@ export function testClock(start = Date.parse("2030-01-01T09:00:00.000Z")) {
  * Starts the app on an in-memory database, with a way to sign people in. Pass `existing` to start
  * a second server on the same database, like a restart; the caller closes that database.
  */
-export async function startApiServer(t: TestContext, now = testClock().now, existing?: DatabaseSync) {
+export async function startApiServer(
+  t: TestContext, now = testClock().now, existing?: DatabaseSync, { trustProxyHops = 0 }: { trustProxyHops?: number } = {},
+) {
   const sqlite = existing ?? openTaskDatabase(":memory:");
-  const server = createTaskServer(useSqliteDatabase(sqlite), undefined, false, { now });
+  const server = createTaskServer(useSqliteDatabase(sqlite), undefined, false, { now, trustProxyHops });
   t.after(async () => {
     server.closeTaskSockets();
     await new Promise((resolve) => server.close(resolve));
@@ -48,16 +50,16 @@ export async function startApiServer(t: TestContext, now = testClock().now, exis
       async mintKey(input: object = { name: "CLI", scopes: ["tasks:read", "tasks:write"] }) {
         const response = await call("POST", "/api/keys", input);
         assert.equal(response.status, 201);
-        return (await response.json()) as { id: number; key: string; key_hint: string; scopes: string[] };
+        return (await response.json()) as { id: number; key: string; key_hint: string; scopes: string[]; expires_at: string | null };
       },
     };
   }
 
   /** Calls the API as a program would: no cookie, just the key. */
-  const withKey = (key: string, method: string, path: string, body?: object) =>
+  const withKey = (key: string, method: string, path: string, body?: object, headers: Record<string, string> = {}) =>
     fetch(baseUrl + path, {
       method,
-      headers: { Authorization: `Bearer ${key}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+      headers: { Authorization: `Bearer ${key}`, ...(body ? { "Content-Type": "application/json" } : {}), ...headers },
       body: body && JSON.stringify(body),
     });
 

@@ -367,3 +367,4 @@ select { width: 100%; padding: .625rem .75rem; color: inherit; font: inherit; ba
 .key-hint { display: block; white-space: nowrap; }
 .danger-button { color: white; background: var(--danger); }
 .danger-button:hover:not(:disabled) { background: #8a2239; }
+.key-status.retiring { color: #8a5a00; }

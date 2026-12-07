@@ -37,6 +37,8 @@ export function apiKeySchema(idColumn: string) {
       created_at TEXT NOT NULL,
       expires_at TEXT,
       revoked_at TEXT,
+      -- Set when the key was rotated: the key that replaced it. It keeps working for a grace period.
+      replaced_by INTEGER,
       last_used_at TEXT,
       request_count INTEGER NOT NULL DEFAULT 0,
       -- The rate limit's token bucket (rate-limit.ts): tokens left, and when. NULL means full.
@@ -44,6 +46,19 @@ export function apiKeySchema(idColumn: string) {
       bucket_updated_ms BIGINT
     )`,
     "CREATE INDEX IF NOT EXISTS api_keys_by_owner ON api_keys (user_id, id)",
+    // Requests per key per day (UTC), for GET /api/v1/usage. One small row per key per day.
+    `CREATE TABLE IF NOT EXISTS api_key_usage (
+      key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+      day TEXT NOT NULL,
+      request_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (key_id, day)
+    )`,
+    // Token buckets that do not belong to a key: the per-IP limit (rate-limit.ts).
+    `CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+      name TEXT PRIMARY KEY,
+      tokens DOUBLE PRECISION NOT NULL,
+      updated_ms BIGINT NOT NULL
+    )`,
   ];
 }
 
@@ -63,11 +78,12 @@ export type ApiKeySummary = {
   created_at: string;
   expires_at: string | null;
   revoked_at: string | null;
+  replaced_by: number | null;
   last_used_at: string | null;
   request_count: number;
 };
 
-const summaryColumns = "id, name, key_hint, scopes, created_at, expires_at, revoked_at, last_used_at, request_count";
+const summaryColumns = "id, name, key_hint, scopes, created_at, expires_at, revoked_at, replaced_by, last_used_at, request_count";
 
 function toSummary(row: DatabaseRow): ApiKeySummary {
   return {
@@ -78,12 +94,35 @@ function toSummary(row: DatabaseRow): ApiKeySummary {
     created_at: String(row.created_at),
     expires_at: row.expires_at === null ? null : String(row.expires_at),
     revoked_at: row.revoked_at === null ? null : String(row.revoked_at),
+    replaced_by: row.replaced_by === null ? null : Number(row.replaced_by),
     last_used_at: row.last_used_at === null ? null : String(row.last_used_at),
     request_count: Number(row.request_count),
   };
 }
 
 export class KeyInputError extends Error {}
+
+/** How long a rotated key keeps working, so the programs using it can be moved to the new one. */
+export const rotationGraceMs = 24 * 60 * 60 * 1000;
+const dayMs = 24 * 60 * 60 * 1000;
+
+/** A UTC day, like 2026-12-08: the unit usage is counted in. */
+export function usageDay(ms: number) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/** Inserts a key row (inside or outside a transaction) and returns its summary with the raw key. */
+async function insertKey(
+  q: Pick<TaskDatabase, "query">, userId: number, name: string, scopes: readonly string[], createdAt: Date, expiresAt: string | null,
+) {
+  const key = apiKeyPrefix + randomBytes(32).toString("base64url");
+  const [row] = await q.query(
+    `INSERT INTO api_keys (user_id, name, key_hash, key_hint, scopes, created_at, expires_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${summaryColumns}`,
+    [userId, name, hashApiKey(key), key.slice(-4), scopes.join(" "), createdAt.toISOString(), expiresAt],
+  );
+  return { ...toSummary(row), key };
+}
 
 const keyFormat = /^tk_live_[A-Za-z0-9_-]{43}$/;
 
@@ -99,13 +138,65 @@ export function createApiKeyStore(database: TaskDatabase, now = Date.now) {
       const expiresAt = input.expires_at ? new Date(input.expires_at) : null;
       if (expiresAt && expiresAt <= createdAt) throw new KeyInputError("expires_at must be in the future.");
 
-      const key = apiKeyPrefix + randomBytes(32).toString("base64url");
-      const [row] = await database.query(
-        `INSERT INTO api_keys (user_id, name, key_hash, key_hint, scopes, created_at, expires_at)
-          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${summaryColumns}`,
-        [userId, input.name, hashApiKey(key), key.slice(-4), input.scopes.join(" "), createdAt.toISOString(), expiresAt?.toISOString() ?? null],
-      );
-      return { ...toSummary(row), key };
+      return insertKey(database, userId, input.name, input.scopes, createdAt, expiresAt?.toISOString() ?? null);
+    },
+
+    /**
+     * Rotation: a new key with the same name, scopes and expiry, and the old key retires in 24
+     * hours instead of at once. That gives time to paste the new key into every program that
+     * used the old one, with no moment where things break. (To stop a leaked key NOW, revoke it.)
+     */
+    async rotate(userId: number, keyId: number): Promise<(ApiKeySummary & { key: string }) | "not_found" | "not_active"> {
+      const lock = database.dialect === "postgres" ? "FOR UPDATE" : "";
+      return database.withTransaction(async (tx) => {
+        const [old] = await tx.query(
+          `SELECT name, scopes, expires_at, revoked_at, replaced_by FROM api_keys WHERE id = $1 AND user_id = $2 ${lock}`, [keyId, userId]);
+        if (!old) return "not_found";
+        const nowMs = now();
+        const oldExpiry = old.expires_at === null ? null : Date.parse(String(old.expires_at));
+        // Only a working key that has not been rotated yet: rotating it twice would leave two old keys alive.
+        if (old.revoked_at !== null || old.replaced_by !== null || (oldExpiry !== null && oldExpiry <= nowMs)) return "not_active";
+
+        const created = await insertKey(tx, userId, String(old.name), String(old.scopes).split(" "), new Date(nowMs),
+          old.expires_at === null ? null : String(old.expires_at));
+        // The old key now expires in 24 h, or sooner if it was going to expire anyway.
+        const retireAt = Math.min(oldExpiry ?? Infinity, nowMs + rotationGraceMs);
+        await tx.query("UPDATE api_keys SET expires_at = $2, replaced_by = $3 WHERE id = $1",
+          [keyId, new Date(retireAt).toISOString(), created.id]);
+        return created;
+      });
+    },
+
+    /**
+     * Requests per key per day for the last 7 days (today included, UTC), every day listed even
+     * when it had none, so a chart can be drawn straight from it.
+     */
+    async usage(userId: number) {
+      const today = Date.parse(usageDay(now()));
+      const days = Array.from({ length: 7 }, (_, n) => usageDay(today - (6 - n) * dayMs));
+      const rows = await database.query(
+        `SELECT k.id, k.name, k.key_hint, u.day, u.request_count FROM api_keys k
+          LEFT JOIN api_key_usage u ON u.key_id = k.id AND u.day >= $2
+          WHERE k.user_id = $1 ORDER BY k.id DESC`, [userId, days[0]]);
+      const keys = new Map<number, { id: number; name: string; key_hint: string; total: number; counts: Map<string, number> }>();
+      for (const row of rows) {
+        const id = Number(row.id);
+        let entry = keys.get(id);
+        if (!entry) keys.set(id, entry = { id, name: String(row.name), key_hint: String(row.key_hint), total: 0, counts: new Map() });
+        if (row.day !== null) {
+          entry.counts.set(String(row.day), Number(row.request_count));
+          entry.total += Number(row.request_count);
+        }
+      }
+      return {
+        object: "usage",
+        from: days[0],
+        to: days[6],
+        keys: [...keys.values()].map(({ counts, ...key }) => ({
+          ...key,
+          days: days.map((date) => ({ date, requests: counts.get(date) ?? 0 })),
+        })),
+      };
     },
 
     /** The user's keys, newest first, revoked ones included so their usage stays visible. */
