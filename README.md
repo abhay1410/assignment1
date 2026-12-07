@@ -44,6 +44,7 @@ The image uses Node.js 24 on Debian slim and runs as the unprivileged `node` use
 | `COOKIE_SECURE` | Set to `1` for HTTPS deployments so browsers only send the session cookie over a secure connection. |
 | `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
 | `MONGODB_URL` | MongoDB connection URL for the activity feed. Set it privately in Render; never commit it. The API and the worker both read it: the API queues events in the outbox, the worker copies them. Without it the feed is off. |
+| `TRUST_PROXY_HOPS` | How many proxies in front of the app add to `X-Forwarded-For`, so the API's per-address rate limit sees real addresses. `0` (the default) ignores the header. See [For developers](#for-developers). |
 | `MODEL_CACHE_DIR` | Folder for the downloaded search model. Defaults to `~/.cache/task-tracker-models`, outside the repository. |
 
 `GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
@@ -145,6 +146,8 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | --- | --- | --- |
 | `GET` | `/` | Open the private task tracker or redirect to sign-in. |
 | `GET` | `/login`, `/signup` | Open the browser sign-in or signup form. |
+| `GET` | `/api-keys` | Open the API keys page, or redirect to sign-in. |
+| Various | `/api/keys`, `/api/v1/...` | The public API and its keys. See [For developers](#for-developers). |
 | `GET` | `/healthz` | Check whether the server is responding. Returns `200` without a session. |
 | `GET` | `/ws` | Open a WebSocket with a valid session. Returns `101` on upgrade, `401` without a session, or `426` for a plain HTTP request. |
 | `POST` | `/auth/signup` | Create an account. Returns `201` with public account fields. |
@@ -189,6 +192,199 @@ curl.exe -i --cookie $cookies "$api/tasks/1"
 curl.exe -i --cookie $cookies "$api/tasks?status=done&limit=2&offset=0"
 curl.exe -i --cookie $cookies -X POST "$api/auth/logout"
 ```
+
+## For developers
+
+The tracker has a public REST API at `/api/v1`. Use it to read and change your tasks from a script, a command-line tool, or an automation service. It uses the same tasks you see in the browser, with the same privacy: a key can only ever reach the tasks of the account that made it.
+
+All examples use the live site. Run them in Bash, macOS Terminal, or Git Bash; in PowerShell, type `curl.exe` instead of `curl` and put the whole command on one line.
+
+```bash
+export TRACKER_KEY=tk_live_...   # your key, from the API keys page
+curl https://abhay1410-task-tracker.onrender.com/api/v1/tasks \
+  -H "Authorization: Bearer $TRACKER_KEY"
+```
+
+### Authentication
+
+The API authenticates requests with **API keys**. Sign in, open **API keys** (top right of the tracker, or `/api-keys`), and choose **Create key**. Give the key a name you will recognise, choose its permissions, and choose when it expires.
+
+Send the key in the `Authorization` header of every request:
+
+```
+Authorization: Bearer tk_live_your_key_here
+```
+
+A key is shown **once**, when you create it. The tracker stores only a SHA-256 fingerprint of it, so nobody (us included) can show it to you again. If you lose a key, revoke it and create another.
+
+Keep keys secret. Do not put them in code you commit, in a web page, or in a URL; store them in an environment variable or a secrets manager. Anyone with a key can do what its permissions allow until it expires or you revoke it.
+
+Requests from the signed-in browser also work: the session cookie counts as the account owner, with every permission and no rate limit. A request that sends both uses the key.
+
+### Permissions (scopes)
+
+Each key has one or both of these scopes. Give a key only what it needs: a dashboard that only displays tasks should get `tasks:read` alone.
+
+| Scope | Allows |
+| --- | --- |
+| `tasks:read` | `GET` and `HEAD` on `/api/v1/tasks` and `/api/v1/tasks/{id}` |
+| `tasks:write` | `POST`, `PUT`, `PATCH` and `DELETE` on the same paths |
+
+`GET /api/v1/usage` needs no scope: any working key can read its owner's usage. Calling a route without its scope returns `403` with the code `missing_scope`. Scopes are checked on the server for every request.
+
+### Tasks
+
+A task looks like this:
+
+```json
+{
+  "id": 1,
+  "title": "Renew passport",
+  "description": "Photos first",
+  "status": "todo",
+  "created_at": "2026-12-07T20:42:33.776Z"
+}
+```
+
+`status` is `todo`, `in_progress` or `done`. A task with a reminder also has `remind_at`, and a task made by Smart Add has `"source": "smart_add"`.
+
+| Method | Path | Does | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/tasks` | List your tasks in ID order. Optional `?status=`, `?limit=`, `?offset=`. | `200` and an array |
+| `POST` | `/api/v1/tasks` | Create a task. `title` is required; `description`, `status` and `remind_at` are optional. | `201`, the task, and its URL in `Location` |
+| `GET` | `/api/v1/tasks/{id}` | Read one task. | `200` and the task |
+| `PUT` | `/api/v1/tasks/{id}` | Replace the editable fields. | `200` and the task |
+| `PATCH` | `/api/v1/tasks/{id}` | Change only the fields you send. | `200` and the task |
+| `DELETE` | `/api/v1/tasks/{id}` | Delete the task. | `204` and no body |
+
+Create a task:
+
+```bash
+curl https://abhay1410-task-tracker.onrender.com/api/v1/tasks \
+  -H "Authorization: Bearer $TRACKER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Renew passport","description":"Photos first"}'
+```
+
+List what is still to do, ten at a time:
+
+```bash
+curl "https://abhay1410-task-tracker.onrender.com/api/v1/tasks?status=todo&limit=10" \
+  -H "Authorization: Bearer $TRACKER_KEY"
+```
+
+Mark it done:
+
+```bash
+curl -X PATCH https://abhay1410-task-tracker.onrender.com/api/v1/tasks/1 \
+  -H "Authorization: Bearer $TRACKER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"status":"done"}'
+```
+
+Delete it:
+
+```bash
+curl -X DELETE https://abhay1410-task-tracker.onrender.com/api/v1/tasks/1 \
+  -H "Authorization: Bearer $TRACKER_KEY"
+```
+
+Request bodies must be JSON with `Content-Type: application/json`, at most 64 KiB. The field rules are the same as for the browser's `/tasks` routes, described in [Endpoints](#endpoints).
+
+### Usage
+
+`GET /api/v1/usage` returns how many requests each of your keys made on each of the last 7 days (UTC, today included). Every day is listed, with `0` for quiet days, so you can chart it directly.
+
+```bash
+curl https://abhay1410-task-tracker.onrender.com/api/v1/usage \
+  -H "Authorization: Bearer $TRACKER_KEY"
+```
+
+```json
+{
+  "object": "usage",
+  "from": "2026-12-01",
+  "to": "2026-12-07",
+  "keys": [
+    {
+      "id": 1, "name": "Laptop CLI", "key_hint": "IUPs", "total": 7,
+      "days": [
+        { "date": "2026-12-01", "requests": 0 },
+        { "date": "2026-12-07", "requests": 7 }
+      ]
+    }
+  ]
+}
+```
+
+(Days 2 to 6 are left out above to keep it short.) The API keys page shows each key's total `request_count` and `last_used_at` as well. Every request counts, including ones refused by the rate limit.
+
+### Rate limits
+
+Each key may make **60 requests a minute**, in bursts of up to **10**. Think of a bucket of 10 tokens: each request takes one, and one token comes back every second. A script that makes one request a second never waits; a script can make 10 quick requests, then has to slow down.
+
+Every response to a key carries its current state:
+
+| Header | Meaning |
+| --- | --- |
+| `X-RateLimit-Limit` | The bucket's size: `10`. |
+| `X-RateLimit-Remaining` | Requests you can make right now. |
+| `X-RateLimit-Reset` | Seconds until the bucket is full again. |
+
+When the bucket is empty the API answers `429 Too Many Requests` with a `Retry-After` header: the number of seconds to wait before trying again.
+
+```json
+{"error":{"type":"rate_limit_error","code":"rate_limited","message":"Too many requests with this API key. Try again in 1 s."}}
+```
+
+Handle a `429` by waiting `Retry-After` seconds and retrying. Do not retry immediately in a loop: refused requests still count toward your usage.
+
+There is a second, looser limit per network address: **120 requests a minute, in bursts of 20**, across all keys used from that address. A `429` with the code `ip_rate_limited` means this one. You will only meet it if you run several busy keys from one machine.
+
+### Errors
+
+The API uses ordinary HTTP status codes. `2xx` means it worked, `4xx` means something about the request needs to change, and `5xx` means the server had a problem. Every error body has the same shape:
+
+```json
+{"error":{"type":"authentication_error","code":"api_key_revoked","message":"This API key has been revoked."}}
+```
+
+`type` says which kind of error it is, `code` (when present) says exactly what happened and is safe to compare in code, and `message` is written for a person and may change. Each response also has a `Request-Id` header; include it when you report a problem.
+
+| Status | `type` | When |
+| --- | --- | --- |
+| `400` | `invalid_request_error` | The body is not valid JSON. |
+| `401` | `authentication_error` | No key, or a key that is wrong, revoked or expired. Codes: `missing_api_key`, `invalid_authorization_header`, `invalid_api_key`, `api_key_revoked`, `api_key_expired`. |
+| `403` | `permission_error` | The key lacks the scope this route needs. Code: `missing_scope`. |
+| `404` | `not_found_error` | No such task, or it belongs to another account (the API does not say which), or no such endpoint. |
+| `405` | `invalid_request_error` | The method is not supported here. The `Allow` header lists the ones that are. |
+| `422` | `invalid_request_error` | A field is wrong, for example an empty `title`. |
+| `429` | `rate_limit_error` | Too many requests. Codes: `rate_limited`, `ip_rate_limited`. |
+| `5xx` | `api_error` | Something went wrong on our side. Retry later. |
+
+### Managing keys
+
+The API keys page lists each key with its name, last four characters, permissions, creation date, last use and request count. The key itself is never shown again. From the page you can:
+
+- **Rotate** a key: you get a new key with the same name, permissions and expiry, and the old key keeps working for 24 hours (or until it was due to expire, if that is sooner). Use this to replace a key without downtime: paste the new key into each program during that day.
+- **Revoke** a key: it stops working on the very next request. Use this when a key may have leaked.
+
+Keys are managed only by a signed-in person, never by another key, so a leaked key cannot make itself new ones. The page uses these routes with the session cookie:
+
+| Method | Path | Does |
+| --- | --- | --- |
+| `GET` | `/api/keys` | List your keys, newest first, revoked ones included. |
+| `POST` | `/api/keys` | Create a key from `{"name", "scopes", "expires_at"}`. `expires_at` is an ISO date and time with a timezone, or `null` for never. Returns `201` and the key, once. |
+| `POST` | `/api/keys/{id}/rotate` | Rotate a key. Returns `201` and the new key, once. `409` if the key is revoked, expired or already rotated. |
+| `DELETE` | `/api/keys/{id}` | Revoke a key. Returns `204`. |
+
+### How it is built, and why
+
+- **Keys are hashed with SHA-256, not bcrypt.** Passwords use bcrypt because it is slow, which makes guessing a weak password expensive. A key is 32 random bytes (2^256 possibilities), so there is nothing to guess, and a fast hash is just as safe. It also lets every request find its key with one indexed lookup. If the database leaked, the hashes could not be used to call the API.
+- **Keys, not JWTs.** A signed token is checked without the database, which is also why it cannot be revoked before it expires. Looking up the key on every request is what makes revoking instant.
+- **The rate limit lives in the database.** Each key's row stores two numbers: tokens left and when. The refill is worked out from the time that has passed, so nothing ticks in the background. The limit survives a restart and is shared by every instance of the app. On PostgreSQL the row is locked during the update, so two requests at the same moment cannot both take the last token.
+- **Why a second limit per address.** The key limit alone has two gaps. Keys are free, so someone could make ten keys and get ten times the limit. And requests with made-up keys never reach a key's bucket at all, yet each one costs a database lookup. The address limit is checked first, before the key is even looked up, and closes both gaps. It is deliberately looser than the key limit, because many honest people can share one address (an office, a university, a mobile network), so a strict limit would punish them for each other. Addresses are stored only as SHA-256 hashes, and the worker deletes a bucket once it would be full again.
+- **Trusting `X-Forwarded-For` safely.** Behind Render's load balancer, every connection comes from the balancer, and the caller's real address is in `X-Forwarded-For`. Clients can send that header too, with anything in it, so the app trusts only the entries added by its own proxies: the last `TRUST_PROXY_HOPS` of them. Locally that setting is `0` and the header is ignored. The first time the app sees the header while it is ignored, it logs how many entries it had, which tells you the number to set.
 
 ## Scheduling reminders
 

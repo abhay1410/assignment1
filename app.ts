@@ -389,6 +389,21 @@ export function createTaskServer(
     sendJson(response, 401, rejection);
   }
 
+  /**
+   * A one-time hint for setting TRUST_PROXY_HOPS: when the header arrives but is not trusted,
+   * log how many entries it had (never the addresses). A request with no X-Forwarded-For of its
+   * own gets one entry per proxy in front of the app.
+   */
+  let forwardedForReported = false;
+  function reportForwardedFor(request: IncomingMessage) {
+    const header = request.headers["x-forwarded-for"];
+    if (forwardedForReported || trustProxyHops > 0 || header === undefined) return;
+    forwardedForReported = true;
+    const entries = String(header).split(",").filter((part) => part.trim()).length;
+    console.info(`X-Forwarded-For arrived with ${entries} ${entries === 1 ? "entry" : "entries"} and is ignored. ` +
+      "If that request sent none of its own, that is the number of proxies: set TRUST_PROXY_HOPS to it.");
+  }
+
   function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined) {
     const task = row && formatTask(row);
     if (task) recordTaskChanges(userId, "updated", [task]);
@@ -650,6 +665,7 @@ export function createTaskServer(
           return;
         }
         // The backstop limit per address, before anything else: it also covers made-up keys.
+        reportForwardedFor(request);
         const byAddress = await chargeAddress(database, clientAddress(request, trustProxyHops), now());
         if (!byAddress.allowed) {
           response.setHeader("Retry-After", byAddress.retryAfterSeconds);
