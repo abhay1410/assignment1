@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f7f7fb">
+    <title>API keys · Task Tracker</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script type="module" src="/keys.js"></script>
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-header">
+        <span class="app-icon" aria-hidden="true"></span>
+        <div>
+          <h1>API keys</h1>
+          <p>Let your own scripts and tools use your tasks through the API.</p>
+        </div>
+        <a class="text-button back-link" href="/">← Back to tasks</a>
+      </header>
+
+      <div class="workspace">
+        <section class="panel compose" aria-labelledby="create-heading">
+          <h2 id="create-heading">New key</h2>
+          <form id="key-form" class="key-form" novalidate>
+            <div class="field">
+              <label for="key-name">Name</label>
+              <input id="key-name" name="name" maxlength="100" placeholder="e.g. Laptop CLI" required>
+              <p class="field-hint">Something to recognise it by later.</p>
+            </div>
+            <fieldset class="field scope-choices">
+              <legend>Permissions</legend>
+              <label><input type="checkbox" name="scope" value="tasks:read" checked> Read tasks <code>tasks:read</code></label>
+              <label><input type="checkbox" name="scope" value="tasks:write"> Create, change and delete tasks <code>tasks:write</code></label>
+            </fieldset>
+            <div class="field">
+              <label for="key-expiry">Expires</label>
+              <select id="key-expiry" name="expiry">
+                <option value="30">In 30 days</option>
+                <option value="90" selected>In 90 days</option>
+                <option value="365">In 1 year</option>
+                <option value="">Never</option>
+              </select>
+            </div>
+            <p id="form-error" class="error" role="alert" hidden></p>
+            <button class="add-button" type="submit">Create key</button>
+          </form>
+
+          <div id="new-key" class="new-key" role="region" aria-labelledby="new-key-heading" hidden>
+            <h3 id="new-key-heading">Copy your new key now</h3>
+            <p>This is the only time it is shown. We keep just a fingerprint of it, so it cannot be shown again. If you lose it, revoke it and make a new one.</p>
+            <label class="visually-hidden" for="new-key-value">Your new API key</label>
+            <input id="new-key-value" class="key-value" readonly spellcheck="false">
+            <div class="new-key-actions">
+              <button id="copy-key" class="add-button" type="button">Copy</button>
+              <button id="dismiss-key" class="text-button" type="button">I've saved it</button>
+            </div>
+            <p id="copy-status" class="field-hint" role="status"></p>
+          </div>
+        </section>
+
+        <section class="panel tasks" aria-labelledby="keys-heading">
+          <header class="tasks-header">
+            <h2 id="keys-heading">Your keys</h2>
+          </header>
+          <div class="task-results">
+            <p id="loading" class="loading">Loading keys…</p>
+            <p id="list-error" class="error" role="alert" hidden></p>
+            <p id="empty" class="empty" hidden>No keys yet. Make one to start using the API.</p>
+            <div class="key-table-wrap">
+              <table id="key-table" class="key-table" hidden>
+                <thead>
+                  <tr>
+                    <th scope="col">Name</th>
+                    <th scope="col">Permissions</th>
+                    <th scope="col">Created</th>
+                    <th scope="col">Last used</th>
+                    <th scope="col">Requests</th>
+                    <th scope="col"><span class="visually-hidden">Status and actions</span></th>
+                  </tr>
+                </thead>
+                <tbody id="key-rows"></tbody>
+              </table>
+            </div>
+            <p class="field-hint key-note">Each key may make 60 requests a minute, in bursts of up to 10. Rotating gives you a new key and keeps the old one working for 24 hours; revoking stops a key at once.</p>
+          </div>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

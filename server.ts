@@ -12,6 +12,8 @@ const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_
   // Loads the model on the first search, then keeps it in memory.
   embedder: createLocalEmbedder(),
   activity: activity?.store,
+  // Behind a load balancer (Render), set TRUST_PROXY_HOPS so the per-address API limit sees real addresses.
+  trustProxyHops: Number(process.env.TRUST_PROXY_HOPS ?? 0) || 0,
 });
 
 function stop() {

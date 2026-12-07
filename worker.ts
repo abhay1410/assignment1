@@ -5,6 +5,7 @@ import { createEmbeddingQueue } from "./embedding-queue.ts";
 import { runEmbeddingWorker } from "./embedding-worker.ts";
 import { createLocalEmbedder } from "./embeddings.ts";
 import { createReminderQueue } from "./reminder-queue.ts";
+import { runRateLimitJanitor } from "./rate-limit.ts";
 import { runReminderWorker } from "./reminder-worker.ts";
 
 const shutdown = new AbortController();
@@ -24,6 +25,7 @@ try {
       runReminderWorker(createReminderQueue(database), shutdown.signal),
       runEmbeddingWorker(createEmbeddingQueue(database), createLocalEmbedder(), shutdown.signal),
       activity && runActivityRelay(createOutboxQueue(database), activity.store, shutdown.signal),
+      runRateLimitJanitor(database, shutdown.signal),
     ]);
   } finally {
     await database.close();

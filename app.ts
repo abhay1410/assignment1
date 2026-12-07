@@ -1,7 +1,10 @@
 import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
+import { chargeAddress, chargeApiKey, clientAddress, rateLimitPolicy } from "./rate-limit.ts";
+import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
 import { insertOutboxEvent } from "./activity-outbox.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase, TaskTransaction } from "./database.ts";
 import {
@@ -42,6 +45,8 @@ const frontendFiles = new Map([
   ["/", { file: "index.html", contentType: "text/html; charset=utf-8" }],
   ["/login", { file: "login.html", contentType: "text/html; charset=utf-8" }],
   ["/signup", { file: "signup.html", contentType: "text/html; charset=utf-8" }],
+  ["/api-keys", { file: "keys.html", contentType: "text/html; charset=utf-8" }],
+  ["/keys.js", { file: "keys.js", contentType: "text/javascript; charset=utf-8" }],
   ["/auth.js", { file: "auth.js", contentType: "text/javascript; charset=utf-8" }],
   ["/styles.css", { file: "styles.css", contentType: "text/css; charset=utf-8" }],
   ["/tracker.js", { file: "tracker.js", contentType: "text/javascript; charset=utf-8" }],
@@ -59,7 +64,27 @@ function readPageNumber(raw: string | null, fallback: number, minimum: number) {
   return /^\d+$/.test(raw) && Number.isSafeInteger(value) && value >= minimum ? value : null;
 }
 
+// ---- Errors in the public API ---------------------------------------------------------
+// The browser UI gets { "error": "text" }. A program needs more: a stable `type` to branch on,
+// and a `code` for the cases it can act on (a revoked key, a missing scope). Responses to
+// /api/v1 are marked here, and sendJson reshapes their errors, so every task handler shared
+// with the UI produces the public format without knowing about it.
+const apiResponses = new WeakSet<ServerResponse>();
+
+function apiErrorType(status: number) {
+  if (status === 401) return "authentication_error";
+  if (status === 403) return "permission_error";
+  if (status === 404) return "not_found_error";
+  if (status === 429) return "rate_limit_error";
+  if (status >= 500) return "api_error";
+  return "invalid_request_error"; // 400, 405, 409, 413, 415, 422: fix the request and try again
+}
+
 function sendJson(response: ServerResponse, status: number, body: unknown) {
+  if (apiResponses.has(response) && status >= 400 && body && typeof body === "object" && "error" in body && typeof body.error === "string") {
+    const { error: message, code } = body as { error: string; code?: string };
+    body = { error: { type: apiErrorType(status), ...(code ? { code } : {}), message } };
+  }
   response.setHeader("Content-Type", "application/json");
   response.statusCode = status;
   response.end(JSON.stringify(body));
@@ -261,11 +286,16 @@ export function createTaskServer(
   database: TaskDatabase,
   parseTask?: TaskParser,
   secureCookies = false,
-  { cacheEnabled = true, heartbeatMs, embedder, activity }: {
+  { cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now, trustProxyHops = 0 }: {
     cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder; activity?: ActivityStore;
+    /** The clock for API keys (expiry, rate limits). Tests pass their own. */
+    now?: () => number;
+    /** How many proxies in front of the app append to X-Forwarded-For. 0 (local) ignores the header. */
+    trustProxyHops?: number;
   } = {},
 ) {
   const accounts = createAccountStore(database);
+  const apiKeys = createApiKeyStore(database, now);
   const loginRetryAfter = createLoginRateLimiter();
   const sessions = createSessionStore(database, secureCookies, (sessionHash) => taskSockets.closeSession(sessionHash));
   const drafts = createSmartAddDraftStore();
@@ -331,6 +361,49 @@ export function createTaskServer(
     });
   }
 
+  /**
+   * Who is calling /api/v1. A Bearer key wins when present (a program said exactly who it is);
+   * otherwise the session cookie, which means the person themselves, with every scope.
+   * Answers 401 itself and returns undefined when neither works.
+   */
+  async function authenticateApiRequest(request: IncomingMessage, response: ServerResponse): Promise<ApiCaller | undefined> {
+    const header = request.headers.authorization;
+    let rejection: { error: string; code: string };
+    if (header !== undefined) {
+      const bearer = /^Bearer ([^\s]+)$/.exec(header);
+      const result = bearer ? await apiKeys.authenticate(bearer[1]) : { rejected: "malformed" as const };
+      if (!("rejected" in result)) return result;
+      rejection = {
+        malformed: { error: "Send the key as: Authorization: Bearer <your key>.", code: "invalid_authorization_header" },
+        invalid: { error: "The API key is not valid.", code: "invalid_api_key" },
+        revoked: { error: "This API key has been revoked.", code: "api_key_revoked" },
+        expired: { error: "This API key has expired.", code: "api_key_expired" },
+      }[result.rejected];
+    } else {
+      const user = await sessions.currentUser(request);
+      if (typeof user?.id === "number") return { keyId: undefined, userId: user.id, scopes: apiScopes };
+      rejection = { error: "Send an API key: Authorization: Bearer <your key>.", code: "missing_api_key" };
+    }
+    // The standard way to tell a client which kind of credentials this endpoint wants.
+    response.setHeader("WWW-Authenticate", 'Bearer realm="tracker"');
+    sendJson(response, 401, rejection);
+  }
+
+  /**
+   * A one-time hint for setting TRUST_PROXY_HOPS: when the header arrives but is not trusted,
+   * log how many entries it had (never the addresses). A request with no X-Forwarded-For of its
+   * own gets one entry per proxy in front of the app.
+   */
+  let forwardedForReported = false;
+  function reportForwardedFor(request: IncomingMessage) {
+    const header = request.headers["x-forwarded-for"];
+    if (forwardedForReported || trustProxyHops > 0 || header === undefined) return;
+    forwardedForReported = true;
+    const entries = String(header).split(",").filter((part) => part.trim()).length;
+    console.info(`X-Forwarded-For arrived with ${entries} ${entries === 1 ? "entry" : "entries"} and is ignored. ` +
+      "If that request sent none of its own, that is the number of proxies: set TRUST_PROXY_HOPS to it.");
+  }
+
   function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined) {
     const task = row && formatTask(row);
     if (task) recordTaskChanges(userId, "updated", [task]);
@@ -339,8 +412,8 @@ export function createTaskServer(
 
   const server = createServer(async (request, response) => {
     try {
-      const target = request.url ?? "";
-      const path = target.split("?", 1)[0];
+      let target = request.url ?? "";
+      let path = target.split("?", 1)[0];
       if (path === "/ws") {
         if (request.method !== "GET") {
           sendMethodNotAllowed(response, "GET");
@@ -431,6 +504,68 @@ export function createTaskServer(
         response.end();
         return;
       }
+      // Managing API keys needs a signed-in person, never another API key: a leaked key
+      // must not be able to mint itself fresh ones.
+      const keyPath = /^\/api\/keys(?:\/([1-9]\d{0,15})(\/rotate)?)?$/.exec(path);
+      if (keyPath) {
+        response.setHeader("Cache-Control", "no-store");
+        const keyId = keyPath[1] === undefined ? undefined : Number(keyPath[1]);
+        const rotating = keyPath[2] !== undefined;
+        const allowed = rotating ? "POST" : keyId === undefined ? "GET, HEAD, POST" : "DELETE";
+        if (!allowed.split(", ").includes(request.method ?? "")) {
+          sendMethodNotAllowed(response, allowed);
+          return;
+        }
+        const user = await sessions.currentUser(request);
+        if (typeof user?.id !== "number") {
+          sendJson(response, 401, { error: "Sign in to manage API keys. API keys cannot manage keys." });
+          return;
+        }
+        if (keyId !== undefined && rotating) {
+          const rotated = await apiKeys.rotate(user.id, keyId);
+          if (rotated === "not_found") {
+            sendJson(response, 404, { error: "API key not found" });
+          } else if (rotated === "not_active") {
+            sendJson(response, 409, { error: "Only an active key that has not been rotated already can be rotated." });
+          } else {
+            response.setHeader("Location", `/api/keys/${rotated.id}`);
+            sendJson(response, 201, rotated);
+          }
+          return;
+        }
+        if (keyId !== undefined) {
+          if (!await apiKeys.revoke(user.id, keyId)) {
+            sendJson(response, 404, { error: "API key not found" });
+            return;
+          }
+          response.statusCode = 204;
+          response.end();
+          return;
+        }
+        if (request.method !== "POST") {
+          sendJson(response, 200, await apiKeys.list(user.id));
+          return;
+        }
+        const body = await readJsonObject(request, response);
+        if (!body) return;
+        const input = createKeyInput.safeParse(body);
+        if (!input.success) {
+          sendJson(response, 422, {
+            error: `Send a name (1 to 100 characters), scopes (one or more of tasks:read, tasks:write) and optionally expires_at (an ISO date and time with a timezone, or null).`,
+          });
+          return;
+        }
+        try {
+          const created = await apiKeys.create(user.id, input.data);
+          response.setHeader("Location", `/api/keys/${created.id}`);
+          sendJson(response, 201, created);
+        } catch (error) {
+          if (!(error instanceof KeyInputError)) throw error;
+          sendJson(response, 422, { error: error.message });
+        }
+        return;
+      }
+
       const frontend = frontendFiles.get(path);
       if (frontend) {
         if (request.method !== "GET" && request.method !== "HEAD") {
@@ -438,10 +573,11 @@ export function createTaskServer(
           return;
         }
 
-        if (path === "/" || path === "/login" || path === "/signup") {
+        if (path === "/" || path === "/api-keys" || path === "/login" || path === "/signup") {
           response.setHeader("Cache-Control", "no-store");
           const signedIn = Boolean(await sessions.currentUser(request));
-          if (path === "/" ? !signedIn : signedIn) {
+          const forSignedIn = path === "/" || path === "/api-keys";
+          if (forSignedIn ? !signedIn : signedIn) {
             response.statusCode = 303;
             response.setHeader("Location", signedIn ? "/" : "/login");
             response.end();
@@ -515,12 +651,73 @@ export function createTaskServer(
         return;
       }
 
+      // ---- The public API: /api/v1/tasks ----
+      // Same tasks, same handlers as the UI's /tasks. What differs is who the caller is (an API
+      // key or the session cookie) and what they may do (the key's scopes).
+      let apiCaller: ApiCaller | undefined;
+      if (path === "/api/v1" || path.startsWith("/api/v1/")) {
+        apiResponses.add(response);
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Request-Id", randomUUID());
+        const apiPath = path.slice("/api/v1".length);
+        if (apiPath !== "/tasks" && apiPath !== "/usage" && !/^\/tasks\/[1-9]\d*$/.test(apiPath)) {
+          sendJson(response, 404, { error: `No such endpoint: ${request.method} ${path}` });
+          return;
+        }
+        // The backstop limit per address, before anything else: it also covers made-up keys.
+        reportForwardedFor(request);
+        const byAddress = await chargeAddress(database, clientAddress(request, trustProxyHops), now());
+        if (!byAddress.allowed) {
+          response.setHeader("Retry-After", byAddress.retryAfterSeconds);
+          sendJson(response, 429, {
+            error: `Too many requests from your network address. Try again in ${byAddress.retryAfterSeconds} s.`,
+            code: "ip_rate_limited",
+          });
+          return;
+        }
+        apiCaller = await authenticateApiRequest(request, response);
+        if (!apiCaller) return;
+        // Every request by a key costs a token from that key's bucket, and is counted.
+        // (Calls with the session cookie are the person in the browser: no bucket.)
+        if (apiCaller.keyId !== undefined) {
+          const limit = await chargeApiKey(database, apiCaller.keyId, now());
+          response.setHeader("X-RateLimit-Limit", rateLimitPolicy.capacity);
+          response.setHeader("X-RateLimit-Remaining", limit.remaining);
+          response.setHeader("X-RateLimit-Reset", limit.resetSeconds);
+          if (!limit.allowed) {
+            response.setHeader("Retry-After", limit.retryAfterSeconds);
+            sendJson(response, 429, {
+              error: `Too many requests with this API key. Try again in ${limit.retryAfterSeconds} s.`,
+              code: "rate_limited",
+            });
+            return;
+          }
+        }
+        // Your own usage needs no scope: any working key (or the session) may see its owner's numbers.
+        if (apiPath === "/usage") {
+          if (request.method !== "GET" && request.method !== "HEAD") {
+            sendMethodNotAllowed(response, "GET, HEAD");
+            return;
+          }
+          sendJson(response, 200, await apiKeys.usage(apiCaller.userId));
+          return;
+        }
+        // Least privilege, checked here for every route: reading needs tasks:read, changing needs tasks:write.
+        const needed = request.method === "GET" || request.method === "HEAD" ? "tasks:read" : "tasks:write";
+        if (!apiCaller.scopes.includes(needed)) {
+          sendJson(response, 403, { error: `This API key does not have the ${needed} scope.`, code: "missing_scope" });
+          return;
+        }
+        target = target.slice("/api/v1".length);
+        path = apiPath;
+      }
+
       if (path !== "/tasks" && !path.startsWith("/tasks/")) {
         sendJson(response, 404, { error: "Route not found" });
         return;
       }
       response.setHeader("Cache-Control", "no-store");
-      const user = await sessions.currentUser(request);
+      const user = apiCaller ? { id: apiCaller.userId } : await sessions.currentUser(request);
       if (!user || typeof user.id !== "number") {
         sendJson(response, 401, loginRequired);
         return;
@@ -588,7 +785,7 @@ export function createTaskServer(
             return;
           }
           if (tasks.length === 1) {
-            response.setHeader("Location", `/tasks/${tasks[0].id}`);
+            response.setHeader("Location", `${apiCaller ? "/api/v1" : ""}/tasks/${tasks[0].id}`);
             sendJson(response, 201, tasks[0]);
           } else {
             sendJson(response, 201, { tasks });
@@ -609,7 +806,7 @@ export function createTaskServer(
           return created;
         });
         recordTaskChanges(userId, "created", [task]);
-        response.setHeader("Location", `/tasks/${task.id}`);
+        response.setHeader("Location", `${apiCaller ? "/api/v1" : ""}/tasks/${task.id}`);
         sendJson(response, 201, task);
         return;
       }

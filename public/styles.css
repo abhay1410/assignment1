@@ -332,3 +332,39 @@ textarea { resize: vertical; }
   .compose, .tasks-header, .search, .task-results, .activity { padding-inline: 1rem; }
   .task-card { align-items: flex-start; flex-direction: column; }
 }
+
+/* ---- API keys page ---- */
+.back-link { margin-inline-start: auto; display: inline-flex; align-items: center; text-decoration: none; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.key-form { display: grid; gap: 1.125rem; margin-top: 1.125rem; }
+.scope-choices { gap: .5rem; padding: 0; margin: 0; border: 0; }
+.scope-choices legend { margin-bottom: .375rem; font-size: .875rem; font-weight: 650; }
+.scope-choices label { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; font-size: .9375rem; }
+.scope-choices input { width: auto; accent-color: var(--primary); }
+.scope-choices code, .key-hint { color: var(--muted); font-size: .8125rem; }
+select { width: 100%; padding: .625rem .75rem; color: inherit; font: inherit; background: #fcfbfe; border: 1px solid #d7d3e5; border-radius: .625rem; }
+.new-key { display: grid; gap: .75rem; margin-top: 1.125rem; padding: 1rem; background: #f4fbf7; border: 1px solid #b9e2cc; border-radius: .875rem; }
+.new-key h3 { font-size: 1.0625rem; }
+.new-key p { font-size: .9375rem; }
+.key-value { font-family: ui-monospace, Consolas, monospace; font-size: .8125rem; background: white; }
+.new-key-actions { display: flex; gap: .5rem; }
+.new-key-actions .add-button { flex: 1; }
+.key-table-wrap { overflow-x: auto; }
+.key-table { width: 100%; border-collapse: collapse; font-size: .9375rem; }
+.key-table th { padding: .5rem .625rem; color: var(--muted); font-size: .75rem; font-weight: 650; text-align: start; text-transform: uppercase; letter-spacing: .04em; border-bottom: 1px solid var(--line); }
+.key-table td { padding: .75rem .625rem; vertical-align: middle; border-bottom: 1px solid var(--line); }
+.key-table tr:last-child td { border-bottom: 0; }
+.key-table td strong { display: block; overflow-wrap: anywhere; }
+.key-table .number { font-variant-numeric: tabular-nums; }
+.key-table .muted, .key-table tr[data-state="revoked"] td { color: var(--muted); }
+.key-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .5rem; }
+.key-status { font-size: .8125rem; }
+.key-status.active { color: #245f49; }
+.key-status.revoked { color: var(--danger); font-weight: 650; }
+.key-note { margin-top: 1rem; }
+.account-summary .keys-link { flex: 0 0 auto; display: inline-flex; align-items: center; text-decoration: none; }
+.scope-choices label { font-weight: 400; }
+.key-hint { display: block; white-space: nowrap; }
+.danger-button { color: white; background: var(--danger); }
+.danger-button:hover:not(:disabled) { background: #8a2239; }
+.key-status.retiring { color: #8a5a00; }

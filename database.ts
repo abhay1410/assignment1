@@ -1,5 +1,6 @@
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { activityOutboxSchema } from "./activity-outbox.ts";
+import { apiKeySchema } from "./api-keys.ts";
 import { embeddingJobIndex, sqliteEmbeddingBackfill, sqliteEmbeddingTriggers } from "./embedding-schema.ts";
 import { reminderDeliverySchema, reminderJobSchema, sqliteReminderTriggers } from "./reminder-schema.ts";
 
@@ -161,6 +162,7 @@ export function openTaskDatabase(path: string | URL) {
       }
       for (const sql of reminderDeliverySchema) database.exec(sql);
       for (const sql of activityOutboxSchema("INTEGER PRIMARY KEY AUTOINCREMENT")) database.exec(sql);
+      for (const sql of apiKeySchema("INTEGER PRIMARY KEY AUTOINCREMENT")) database.exec(sql);
       database.exec(sqliteReminderTriggers);
       database.exec(embeddingJobIndex);
       database.exec(sqliteEmbeddingTriggers);
