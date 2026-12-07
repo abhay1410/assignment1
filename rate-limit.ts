@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
-import { usageDay } from "./api-keys.ts";
 import type { TaskDatabase } from "./database.ts";
 
 // ---- Token bucket rate limiting ----------------------------------------------------------
@@ -26,6 +25,11 @@ export const rateLimitPolicy = {
   /** Tokens added per second: 1/s is 60 requests a minute. */
   refillPerSecond: 1,
 };
+
+/** A UTC day, like 2026-12-08: the unit usage is counted in. */
+export function usageDay(ms: number) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
 
 export type RateLimitResult = {
   allowed: boolean;
@@ -55,6 +59,21 @@ export function takeToken(tokens: number | null, updatedMs: number | null, nowMs
       resetSeconds: Math.ceil((capacity - left) / refillPerSecond),
       retryAfterSeconds: allowed ? 0 : Math.ceil((1 - left) / refillPerSecond),
     } satisfies RateLimitResult,
+  };
+}
+
+/**
+ * A look at a bucket without taking a token: what the keys page shows as "remaining". The same
+ * refill arithmetic as takeToken, so the page and the next request agree.
+ */
+export function peekBucket(tokens: number | null, updatedMs: number | null, nowMs: number, policy = rateLimitPolicy) {
+  const { capacity, refillPerSecond } = policy;
+  const elapsedSeconds = updatedMs === null ? 0 : Math.max(0, nowMs - updatedMs) / 1000;
+  const available = Math.min(capacity, (tokens ?? capacity) + elapsedSeconds * refillPerSecond);
+  return {
+    limit: capacity,
+    remaining: Math.floor(available),
+    reset_seconds: Math.ceil((capacity - available) / refillPerSecond),
   };
 }
 
