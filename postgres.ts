@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { activityOutboxSchema } from "./activity-outbox.ts";
+import { apiKeySchema } from "./api-keys.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase } from "./database.ts";
 import { postgresEmbeddingBackfill, postgresEmbeddingSchema } from "./embedding-schema.ts";
 import { embeddingDimensions } from "./embeddings.ts";
@@ -42,6 +43,7 @@ const schema = [
   "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS claimed_until TEXT",
   ...reminderDeliverySchema,
   ...activityOutboxSchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
+  ...apiKeySchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
   ...postgresReminderTriggers,
   ...postgresEmbeddingSchema,
 ];

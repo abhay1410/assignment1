@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
+import { createApiKeyStore, createKeyInput, KeyInputError } from "./api-keys.ts";
 import { insertOutboxEvent } from "./activity-outbox.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase, TaskTransaction } from "./database.ts";
 import {
@@ -261,11 +262,14 @@ export function createTaskServer(
   database: TaskDatabase,
   parseTask?: TaskParser,
   secureCookies = false,
-  { cacheEnabled = true, heartbeatMs, embedder, activity }: {
+  { cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now }: {
     cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder; activity?: ActivityStore;
+    /** The clock for API keys (expiry, rate limits). Tests pass their own. */
+    now?: () => number;
   } = {},
 ) {
   const accounts = createAccountStore(database);
+  const apiKeys = createApiKeyStore(database, now);
   const loginRetryAfter = createLoginRateLimiter();
   const sessions = createSessionStore(database, secureCookies, (sessionHash) => taskSockets.closeSession(sessionHash));
   const drafts = createSmartAddDraftStore();
@@ -431,6 +435,55 @@ export function createTaskServer(
         response.end();
         return;
       }
+      // Managing API keys needs a signed-in person, never another API key: a leaked key
+      // must not be able to mint itself fresh ones.
+      const keyPath = /^\/api\/keys(?:\/([1-9]\d{0,15}))?$/.exec(path);
+      if (keyPath) {
+        response.setHeader("Cache-Control", "no-store");
+        const keyId = keyPath[1] === undefined ? undefined : Number(keyPath[1]);
+        const allowed = keyId === undefined ? "GET, HEAD, POST" : "DELETE";
+        if (!allowed.split(", ").includes(request.method ?? "")) {
+          sendMethodNotAllowed(response, allowed);
+          return;
+        }
+        const user = await sessions.currentUser(request);
+        if (typeof user?.id !== "number") {
+          sendJson(response, 401, { error: "Sign in to manage API keys. API keys cannot manage keys." });
+          return;
+        }
+        if (keyId !== undefined) {
+          if (!await apiKeys.revoke(user.id, keyId)) {
+            sendJson(response, 404, { error: "API key not found" });
+            return;
+          }
+          response.statusCode = 204;
+          response.end();
+          return;
+        }
+        if (request.method !== "POST") {
+          sendJson(response, 200, await apiKeys.list(user.id));
+          return;
+        }
+        const body = await readJsonObject(request, response);
+        if (!body) return;
+        const input = createKeyInput.safeParse(body);
+        if (!input.success) {
+          sendJson(response, 422, {
+            error: `Send a name (1 to 100 characters), scopes (one or more of tasks:read, tasks:write) and optionally expires_at (an ISO date and time with a timezone, or null).`,
+          });
+          return;
+        }
+        try {
+          const created = await apiKeys.create(user.id, input.data);
+          response.setHeader("Location", `/api/keys/${created.id}`);
+          sendJson(response, 201, created);
+        } catch (error) {
+          if (!(error instanceof KeyInputError)) throw error;
+          sendJson(response, 422, { error: error.message });
+        }
+        return;
+      }
+
       const frontend = frontendFiles.get(path);
       if (frontend) {
         if (request.method !== "GET" && request.method !== "HEAD") {
