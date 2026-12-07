@@ -45,6 +45,8 @@ const frontendFiles = new Map([
   ["/", { file: "index.html", contentType: "text/html; charset=utf-8" }],
   ["/login", { file: "login.html", contentType: "text/html; charset=utf-8" }],
   ["/signup", { file: "signup.html", contentType: "text/html; charset=utf-8" }],
+  ["/api-keys", { file: "keys.html", contentType: "text/html; charset=utf-8" }],
+  ["/keys.js", { file: "keys.js", contentType: "text/javascript; charset=utf-8" }],
   ["/auth.js", { file: "auth.js", contentType: "text/javascript; charset=utf-8" }],
   ["/styles.css", { file: "styles.css", contentType: "text/css; charset=utf-8" }],
   ["/tracker.js", { file: "tracker.js", contentType: "text/javascript; charset=utf-8" }],
@@ -541,10 +543,11 @@ export function createTaskServer(
           return;
         }
 
-        if (path === "/" || path === "/login" || path === "/signup") {
+        if (path === "/" || path === "/api-keys" || path === "/login" || path === "/signup") {
           response.setHeader("Cache-Control", "no-store");
           const signedIn = Boolean(await sessions.currentUser(request));
-          if (path === "/" ? !signedIn : signedIn) {
+          const forSignedIn = path === "/" || path === "/api-keys";
+          if (forSignedIn ? !signedIn : signedIn) {
             response.statusCode = 303;
             response.setHeader("Location", signedIn ? "/" : "/login");
             response.end();

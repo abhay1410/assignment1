@@ -100,3 +100,24 @@ test("Revoking marks the key revoked; nobody can revoke someone else's key", asy
   assert.equal(key.revoked_at, "2030-01-01T09:00:00.000Z");
   assert.equal((await alice.call("DELETE", "/api/keys/999")).status, 404);
 });
+
+test("The API keys page is for signed-in people, and its script is served", async (t) => {
+  const { baseUrl, signIn } = await startApiServer(t);
+  const signedOut = await fetch(`${baseUrl}/api-keys`, { redirect: "manual" });
+  assert.deepEqual([signedOut.status, signedOut.headers.get("location")], [303, "/login"]);
+
+  const alice = signIn("alice@example.com");
+  const page = await alice.call("GET", "/api-keys");
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("cache-control"), "no-store");
+  const html = await page.text();
+  assert.match(html, /<script type="module" src="\/keys\.js">/);
+  assert.match(html, /only time it is shown/);
+
+  const script = await fetch(`${baseUrl}/keys.js`);
+  assert.match(script.headers.get("content-type") ?? "", /^text\/javascript\b/);
+  assert.match(await script.text(), /\/api\/keys/);
+
+  const tracker = await (await alice.call("GET", "/")).text();
+  assert.match(tracker, /href="\/api-keys"/, "the tracker links to it");
+});
