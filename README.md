@@ -44,7 +44,7 @@ The image uses Node.js 24 on Debian slim and runs as the unprivileged `node` use
 | `COOKIE_SECURE` | Set to `1` for HTTPS deployments so browsers only send the session cookie over a secure connection. |
 | `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
 | `MONGODB_URL` | MongoDB connection URL for the activity feed. Set it privately in Render; never commit it. The API and the worker both read it: the API queues events in the outbox, the worker copies them. Without it the feed is off. |
-| `TRUST_PROXY_HOPS` | How many proxies in front of the app add to `X-Forwarded-For`, so the API's per-address rate limit sees real addresses. `0` (the default) ignores the header. See [For developers](#for-developers). |
+| `TRUST_PROXY_HOPS` | How many proxies in front of the app add to `X-Forwarded-For`, so the login limit and the API's per-address rate limit see real addresses (Render: `3`). `0` (the default) ignores the header. See [For developers](#for-developers). |
 | `MODEL_CACHE_DIR` | Folder for the downloaded search model. Defaults to `~/.cache/task-tracker-models`, outside the repository. |
 
 `GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
