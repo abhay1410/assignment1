@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
+import { chargeApiKey, rateLimitPolicy } from "./rate-limit.ts";
 import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
 import { insertOutboxEvent } from "./activity-outbox.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase, TaskTransaction } from "./database.ts";
@@ -632,6 +633,22 @@ export function createTaskServer(
         }
         apiCaller = await authenticateApiRequest(request, response);
         if (!apiCaller) return;
+        // Every request by a key costs a token from that key's bucket, and is counted.
+        // (Calls with the session cookie are the person in the browser: no bucket.)
+        if (apiCaller.keyId !== undefined) {
+          const limit = await chargeApiKey(database, apiCaller.keyId, now());
+          response.setHeader("X-RateLimit-Limit", rateLimitPolicy.capacity);
+          response.setHeader("X-RateLimit-Remaining", limit.remaining);
+          response.setHeader("X-RateLimit-Reset", limit.resetSeconds);
+          if (!limit.allowed) {
+            response.setHeader("Retry-After", limit.retryAfterSeconds);
+            sendJson(response, 429, {
+              error: `Too many requests with this API key. Try again in ${limit.retryAfterSeconds} s.`,
+              code: "rate_limited",
+            });
+            return;
+          }
+        }
         // Least privilege, checked here for every route: reading needs tasks:read, changing needs tasks:write.
         const needed = request.method === "GET" || request.method === "HEAD" ? "tasks:read" : "tasks:write";
         if (!apiCaller.scopes.includes(needed)) {

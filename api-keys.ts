@@ -38,7 +38,10 @@ export function apiKeySchema(idColumn: string) {
       expires_at TEXT,
       revoked_at TEXT,
       last_used_at TEXT,
-      request_count INTEGER NOT NULL DEFAULT 0
+      request_count INTEGER NOT NULL DEFAULT 0,
+      -- The rate limit's token bucket (rate-limit.ts): tokens left, and when. NULL means full.
+      bucket_tokens DOUBLE PRECISION,
+      bucket_updated_ms BIGINT
     )`,
     "CREATE INDEX IF NOT EXISTS api_keys_by_owner ON api_keys (user_id, id)",
   ];

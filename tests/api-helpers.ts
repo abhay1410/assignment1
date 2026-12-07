@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import type { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { createTaskServer } from "../app.ts";
 import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
@@ -11,14 +12,17 @@ export function testClock(start = Date.parse("2030-01-01T09:00:00.000Z")) {
   return { now: () => time, advance: (ms: number) => { time += ms; } };
 }
 
-/** Starts the app on an in-memory database, with a way to sign people in. */
-export async function startApiServer(t: TestContext, now = testClock().now) {
-  const sqlite = openTaskDatabase(":memory:");
+/**
+ * Starts the app on an in-memory database, with a way to sign people in. Pass `existing` to start
+ * a second server on the same database, like a restart; the caller closes that database.
+ */
+export async function startApiServer(t: TestContext, now = testClock().now, existing?: DatabaseSync) {
+  const sqlite = existing ?? openTaskDatabase(":memory:");
   const server = createTaskServer(useSqliteDatabase(sqlite), undefined, false, { now });
   t.after(async () => {
     server.closeTaskSockets();
     await new Promise((resolve) => server.close(resolve));
-    sqlite.close();
+    if (!existing) sqlite.close();
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
