@@ -104,16 +104,8 @@ function renderKey(key) {
   created.textContent = dateFormat.format(new Date(key.created_at));
   cell(row, created);
 
-  if (key.last_used_at) {
-    const used = document.createElement("time");
-    used.dateTime = key.last_used_at;
-    used.title = dateTimeFormat.format(new Date(key.last_used_at));
-    used.textContent = timeAgo(key.last_used_at);
-    cell(row, used);
-  } else {
-    cell(row, "Never", "muted");
-  }
-  cell(row, key.request_count.toLocaleString(), "number");
+  row.dataset.id = key.id;
+  showUsage(cell(row, "", "last-used"), cell(row, "", "number requests"), cell(row, "", "remaining"), key);
 
   const actions = document.createElement("div");
   actions.className = "key-actions";
@@ -125,6 +117,57 @@ function renderKey(key) {
   cell(row, actions);
   return row;
 }
+
+/** The columns that change while you watch: last used, requests, and what is left of the rate limit. */
+function showUsage(lastUsedCell, requestsCell, remainingCell, key) {
+  if (key.last_used_at) {
+    const used = document.createElement("time");
+    used.dateTime = key.last_used_at;
+    used.title = dateTimeFormat.format(new Date(key.last_used_at));
+    used.textContent = timeAgo(key.last_used_at);
+    lastUsedCell.replaceChildren(used);
+    lastUsedCell.classList.remove("muted");
+  } else {
+    lastUsedCell.textContent = "Never";
+    lastUsedCell.classList.add("muted");
+  }
+  requestsCell.textContent = key.request_count.toLocaleString();
+
+  // A revoked or expired key has no quota worth showing: it cannot make requests at all.
+  const { limit, remaining, reset_seconds: reset } = key.rate_limit;
+  if (keyStatus(key).tone === "revoked") {
+    remainingCell.textContent = "—";
+    remainingCell.removeAttribute("title");
+    remainingCell.dataset.level = "";
+    return;
+  }
+  remainingCell.textContent = `${remaining} of ${limit}`;
+  remainingCell.title = reset === 0
+    ? `Full: up to ${limit} requests can be sent at once.`
+    : `Requests that can be sent right now. One comes back each second; full again in ${reset} s.`;
+  remainingCell.dataset.level = remaining === 0 ? "empty" : remaining < limit / 2 ? "low" : "";
+}
+
+/**
+ * Keeps the usage columns current while the page is open: the bucket refills every second, so a
+ * number from a minute ago would be wrong. Only those cells change, so a half-finished "Yes,
+ * revoke?" is not reset under the user's mouse.
+ */
+async function refreshUsage() {
+  if (document.visibilityState !== "visible" || table.hidden) return;
+  let keys;
+  try {
+    keys = await requestKeys("/api/keys");
+  } catch {
+    return; // the next tick will try again; a full reload shows the error
+  }
+  for (const key of keys) {
+    const row = rows.querySelector(`tr[data-id="${key.id}"]`);
+    if (!row) continue; // made in another tab: it appears on the next full load
+    showUsage(row.querySelector(".last-used"), row.querySelector(".requests"), row.querySelector(".remaining"), key);
+  }
+}
+setInterval(refreshUsage, 5_000);
 
 function button(text, className, label) {
   const element = document.createElement("button");

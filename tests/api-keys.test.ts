@@ -29,6 +29,7 @@ test("Minting a key returns it once; the database keeps only its SHA-256 hash", 
     id: 0, key: "", name: "My CLI", key_hint: created.key.slice(-4), scopes: ["tasks:read"],
     created_at: "2030-01-01T09:00:00.000Z", expires_at: "2030-06-01T00:00:00.000Z",
     revoked_at: null, replaced_by: null, last_used_at: null, request_count: 0,
+    rate_limit: { limit: 10, remaining: 10, reset_seconds: 0 },
   });
 
   const stored = everyStoredValue(sqlite);
@@ -50,7 +51,7 @@ test("The list shows name, scopes, dates and usage, but never the key or its has
   const keys = JSON.parse(text);
   assert.deepEqual(keys.map((key: { name: string }) => key.name), ["Zapier", "Laptop"], "newest first");
   assert.deepEqual(Object.keys(keys[0]).sort(),
-    ["created_at", "expires_at", "id", "key_hint", "last_used_at", "name", "replaced_by", "request_count", "revoked_at", "scopes"]);
+    ["created_at", "expires_at", "id", "key_hint", "last_used_at", "name", "rate_limit", "replaced_by", "request_count", "revoked_at", "scopes"]);
 });
 
 test("Only a signed-in person can manage keys: no session, or only an API key, is 401", async (t) => {

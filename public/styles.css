@@ -368,3 +368,7 @@ select { width: 100%; padding: .625rem .75rem; color: inherit; font: inherit; ba
 .danger-button { color: white; background: var(--danger); }
 .danger-button:hover:not(:disabled) { background: #8a2239; }
 .key-status.retiring { color: #8a5a00; }
+.key-table .remaining { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.key-table .remaining[data-level="low"] { color: #8a5a00; }
+.key-table .remaining[data-level="empty"] { color: var(--danger); font-weight: 650; }
+.key-table abbr { text-decoration: none; }

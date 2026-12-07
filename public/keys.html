@@ -76,13 +76,14 @@
                     <th scope="col">Created</th>
                     <th scope="col">Last used</th>
                     <th scope="col">Requests</th>
+                    <th scope="col"><abbr title="Requests this key can send right now, out of its burst of 10">Remaining</abbr></th>
                     <th scope="col"><span class="visually-hidden">Status and actions</span></th>
                   </tr>
                 </thead>
                 <tbody id="key-rows"></tbody>
               </table>
             </div>
-            <p class="field-hint key-note">Each key may make 60 requests a minute, in bursts of up to 10. Rotating gives you a new key and keeps the old one working for 24 hours; revoking stops a key at once.</p>
+            <p class="field-hint key-note">Each key may make 60 requests a minute, in bursts of up to 10: Remaining shows how many it can send right now. Rotating gives you a new key and keeps the old one working for 24 hours; revoking stops a key at once.</p>
           </div>
         </section>
       </div>

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { DatabaseRow, TaskDatabase } from "./database.ts";
+import { peekBucket, usageDay } from "./rate-limit.ts";
 
 // ---- API keys ------------------------------------------------------------------------
 // A session cookie is for a person in a browser: it is set at login, sent automatically, and
@@ -81,11 +82,14 @@ export type ApiKeySummary = {
   replaced_by: number | null;
   last_used_at: string | null;
   request_count: number;
+  /** The rate limit bucket right now: requests left, out of how many, and seconds until full. */
+  rate_limit: { limit: number; remaining: number; reset_seconds: number };
 };
 
-const summaryColumns = "id, name, key_hint, scopes, created_at, expires_at, revoked_at, replaced_by, last_used_at, request_count";
+const summaryColumns =
+  "id, name, key_hint, scopes, created_at, expires_at, revoked_at, replaced_by, last_used_at, request_count, bucket_tokens, bucket_updated_ms";
 
-function toSummary(row: DatabaseRow): ApiKeySummary {
+function toSummary(row: DatabaseRow, nowMs: number): ApiKeySummary {
   return {
     id: Number(row.id),
     name: String(row.name),
@@ -97,6 +101,11 @@ function toSummary(row: DatabaseRow): ApiKeySummary {
     replaced_by: row.replaced_by === null ? null : Number(row.replaced_by),
     last_used_at: row.last_used_at === null ? null : String(row.last_used_at),
     request_count: Number(row.request_count),
+    rate_limit: peekBucket(
+      row.bucket_tokens === null ? null : Number(row.bucket_tokens),
+      row.bucket_updated_ms === null ? null : Number(row.bucket_updated_ms),
+      nowMs,
+    ),
   };
 }
 
@@ -106,10 +115,6 @@ export class KeyInputError extends Error {}
 export const rotationGraceMs = 24 * 60 * 60 * 1000;
 const dayMs = 24 * 60 * 60 * 1000;
 
-/** A UTC day, like 2026-12-08: the unit usage is counted in. */
-export function usageDay(ms: number) {
-  return new Date(ms).toISOString().slice(0, 10);
-}
 
 /** Inserts a key row (inside or outside a transaction) and returns its summary with the raw key. */
 async function insertKey(
@@ -121,7 +126,7 @@ async function insertKey(
       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${summaryColumns}`,
     [userId, name, hashApiKey(key), key.slice(-4), scopes.join(" "), createdAt.toISOString(), expiresAt],
   );
-  return { ...toSummary(row), key };
+  return { ...toSummary(row, createdAt.getTime()), key };
 }
 
 const keyFormat = /^tk_live_[A-Za-z0-9_-]{43}$/;
@@ -202,7 +207,8 @@ export function createApiKeyStore(database: TaskDatabase, now = Date.now) {
     /** The user's keys, newest first, revoked ones included so their usage stays visible. */
     async list(userId: number) {
       const rows = await database.query(`SELECT ${summaryColumns} FROM api_keys WHERE user_id = $1 ORDER BY id DESC`, [userId]);
-      return rows.map(toSummary);
+      const nowMs = now();
+      return rows.map((row) => toSummary(row, nowMs));
     },
 
     /**

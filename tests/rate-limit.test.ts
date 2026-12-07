@@ -234,3 +234,25 @@ test("Behind a proxy, login attempts are limited per caller, not for everyone at
   // Before this fix every caller shared the proxy's address, so this person was blocked too.
   assert.equal(await login("198.51.100.1"), 401, "someone else can still sign in");
 });
+
+test("The key list shows what is left of each bucket right now, and looking does not use it up", async (t) => {
+  const clock = testClock();
+  const { signIn, withKey } = await startApiServer(t, clock.now);
+  const alice = signIn("alice@example.com");
+  const { key } = await alice.mintKey();
+  const remaining = async () => (await (await alice.call("GET", "/api/keys")).json())[0].rate_limit;
+
+  assert.deepEqual(await remaining(), { limit: 10, remaining: 10, reset_seconds: 0 }, "a new key: full");
+  for (let n = 0; n < 4; n++) await (await withKey(key, "GET", "/api/v1/tasks")).body?.cancel();
+  assert.deepEqual(await remaining(), { limit: 10, remaining: 6, reset_seconds: 4 });
+  assert.deepEqual(await remaining(), { limit: 10, remaining: 6, reset_seconds: 4 }, "the page looking twice takes nothing");
+
+  clock.advance(2_500);
+  assert.deepEqual(await remaining(), { limit: 10, remaining: 8, reset_seconds: 2 }, "refilled 2.5 tokens: 8 whole ones");
+  const next = await withKey(key, "GET", "/api/v1/tasks");
+  await next.body?.cancel();
+  assert.equal(next.headers.get("x-ratelimit-remaining"), "7", "the next request agrees with what the page showed");
+
+  clock.advance(60_000);
+  assert.deepEqual(await remaining(), { limit: 10, remaining: 10, reset_seconds: 0 }, "full again, never more");
+});
