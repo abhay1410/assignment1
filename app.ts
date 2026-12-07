@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
-import { createApiKeyStore, createKeyInput, KeyInputError } from "./api-keys.ts";
+import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
 import { insertOutboxEvent } from "./activity-outbox.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase, TaskTransaction } from "./database.ts";
 import {
@@ -60,7 +61,27 @@ function readPageNumber(raw: string | null, fallback: number, minimum: number) {
   return /^\d+$/.test(raw) && Number.isSafeInteger(value) && value >= minimum ? value : null;
 }
 
+// ---- Errors in the public API ---------------------------------------------------------
+// The browser UI gets { "error": "text" }. A program needs more: a stable `type` to branch on,
+// and a `code` for the cases it can act on (a revoked key, a missing scope). Responses to
+// /api/v1 are marked here, and sendJson reshapes their errors, so every task handler shared
+// with the UI produces the public format without knowing about it.
+const apiResponses = new WeakSet<ServerResponse>();
+
+function apiErrorType(status: number) {
+  if (status === 401) return "authentication_error";
+  if (status === 403) return "permission_error";
+  if (status === 404) return "not_found_error";
+  if (status === 429) return "rate_limit_error";
+  if (status >= 500) return "api_error";
+  return "invalid_request_error"; // 400, 405, 409, 413, 415, 422: fix the request and try again
+}
+
 function sendJson(response: ServerResponse, status: number, body: unknown) {
+  if (apiResponses.has(response) && status >= 400 && body && typeof body === "object" && "error" in body && typeof body.error === "string") {
+    const { error: message, code } = body as { error: string; code?: string };
+    body = { error: { type: apiErrorType(status), ...(code ? { code } : {}), message } };
+  }
   response.setHeader("Content-Type", "application/json");
   response.statusCode = status;
   response.end(JSON.stringify(body));
@@ -335,6 +356,34 @@ export function createTaskServer(
     });
   }
 
+  /**
+   * Who is calling /api/v1. A Bearer key wins when present (a program said exactly who it is);
+   * otherwise the session cookie, which means the person themselves, with every scope.
+   * Answers 401 itself and returns undefined when neither works.
+   */
+  async function authenticateApiRequest(request: IncomingMessage, response: ServerResponse): Promise<ApiCaller | undefined> {
+    const header = request.headers.authorization;
+    let rejection: { error: string; code: string };
+    if (header !== undefined) {
+      const bearer = /^Bearer ([^\s]+)$/.exec(header);
+      const result = bearer ? await apiKeys.authenticate(bearer[1]) : { rejected: "malformed" as const };
+      if (!("rejected" in result)) return result;
+      rejection = {
+        malformed: { error: "Send the key as: Authorization: Bearer <your key>.", code: "invalid_authorization_header" },
+        invalid: { error: "The API key is not valid.", code: "invalid_api_key" },
+        revoked: { error: "This API key has been revoked.", code: "api_key_revoked" },
+        expired: { error: "This API key has expired.", code: "api_key_expired" },
+      }[result.rejected];
+    } else {
+      const user = await sessions.currentUser(request);
+      if (typeof user?.id === "number") return { keyId: undefined, userId: user.id, scopes: apiScopes };
+      rejection = { error: "Send an API key: Authorization: Bearer <your key>.", code: "missing_api_key" };
+    }
+    // The standard way to tell a client which kind of credentials this endpoint wants.
+    response.setHeader("WWW-Authenticate", 'Bearer realm="tracker"');
+    sendJson(response, 401, rejection);
+  }
+
   function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined) {
     const task = row && formatTask(row);
     if (task) recordTaskChanges(userId, "updated", [task]);
@@ -343,8 +392,8 @@ export function createTaskServer(
 
   const server = createServer(async (request, response) => {
     try {
-      const target = request.url ?? "";
-      const path = target.split("?", 1)[0];
+      let target = request.url ?? "";
+      let path = target.split("?", 1)[0];
       if (path === "/ws") {
         if (request.method !== "GET") {
           sendMethodNotAllowed(response, "GET");
@@ -568,12 +617,37 @@ export function createTaskServer(
         return;
       }
 
+      // ---- The public API: /api/v1/tasks ----
+      // Same tasks, same handlers as the UI's /tasks. What differs is who the caller is (an API
+      // key or the session cookie) and what they may do (the key's scopes).
+      let apiCaller: ApiCaller | undefined;
+      if (path === "/api/v1" || path.startsWith("/api/v1/")) {
+        apiResponses.add(response);
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Request-Id", randomUUID());
+        const apiPath = path.slice("/api/v1".length);
+        if (apiPath !== "/tasks" && !/^\/tasks\/[1-9]\d*$/.test(apiPath)) {
+          sendJson(response, 404, { error: `No such endpoint: ${request.method} ${path}` });
+          return;
+        }
+        apiCaller = await authenticateApiRequest(request, response);
+        if (!apiCaller) return;
+        // Least privilege, checked here for every route: reading needs tasks:read, changing needs tasks:write.
+        const needed = request.method === "GET" || request.method === "HEAD" ? "tasks:read" : "tasks:write";
+        if (!apiCaller.scopes.includes(needed)) {
+          sendJson(response, 403, { error: `This API key does not have the ${needed} scope.`, code: "missing_scope" });
+          return;
+        }
+        target = target.slice("/api/v1".length);
+        path = apiPath;
+      }
+
       if (path !== "/tasks" && !path.startsWith("/tasks/")) {
         sendJson(response, 404, { error: "Route not found" });
         return;
       }
       response.setHeader("Cache-Control", "no-store");
-      const user = await sessions.currentUser(request);
+      const user = apiCaller ? { id: apiCaller.userId } : await sessions.currentUser(request);
       if (!user || typeof user.id !== "number") {
         sendJson(response, 401, loginRequired);
         return;
@@ -641,7 +715,7 @@ export function createTaskServer(
             return;
           }
           if (tasks.length === 1) {
-            response.setHeader("Location", `/tasks/${tasks[0].id}`);
+            response.setHeader("Location", `${apiCaller ? "/api/v1" : ""}/tasks/${tasks[0].id}`);
             sendJson(response, 201, tasks[0]);
           } else {
             sendJson(response, 201, { tasks });
@@ -662,7 +736,7 @@ export function createTaskServer(
           return created;
         });
         recordTaskChanges(userId, "created", [task]);
-        response.setHeader("Location", `/tasks/${task.id}`);
+        response.setHeader("Location", `${apiCaller ? "/api/v1" : ""}/tasks/${task.id}`);
         sendJson(response, 201, task);
         return;
       }

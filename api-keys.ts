@@ -82,6 +82,12 @@ function toSummary(row: DatabaseRow): ApiKeySummary {
 
 export class KeyInputError extends Error {}
 
+const keyFormat = /^tk_live_[A-Za-z0-9_-]{43}$/;
+
+/** Who is calling, when a request brings a valid key. */
+export type ApiCaller = { keyId: number | undefined; userId: number; scopes: readonly ApiScope[] };
+export type KeyRejection = "invalid" | "revoked" | "expired";
+
 export function createApiKeyStore(database: TaskDatabase, now = Date.now) {
   return {
     /** Makes a key. The returned `key` is the only copy that will ever exist outside the caller. */
@@ -103,6 +109,20 @@ export function createApiKeyStore(database: TaskDatabase, now = Date.now) {
     async list(userId: number) {
       const rows = await database.query(`SELECT ${summaryColumns} FROM api_keys WHERE user_id = $1 ORDER BY id DESC`, [userId]);
       return rows.map(toSummary);
+    },
+
+    /**
+     * Checks a key from an Authorization header. It is hashed and looked up by the hash, exactly
+     * like a session cookie. Checked on every request, so revoking or expiring takes effect at once.
+     */
+    async authenticate(key: string): Promise<ApiCaller | { rejected: KeyRejection }> {
+      if (!keyFormat.test(key)) return { rejected: "invalid" }; // not even shaped like a key: no database trip
+      const [row] = await database.query(
+        "SELECT id, user_id, scopes, expires_at, revoked_at FROM api_keys WHERE key_hash = $1", [hashApiKey(key)]);
+      if (!row) return { rejected: "invalid" };
+      if (row.revoked_at !== null) return { rejected: "revoked" };
+      if (row.expires_at !== null && Date.parse(String(row.expires_at)) <= now()) return { rejected: "expired" };
+      return { keyId: Number(row.id), userId: Number(row.user_id), scopes: String(row.scopes).split(" ") as ApiScope[] };
     },
 
     /** Revokes one of the user's keys. Returns false if it is not theirs (or does not exist). */
