@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
-import { chargeAddress, chargeApiKey, clientAddress, rateLimitPolicy } from "./rate-limit.ts";
+import { addressRateLimitPolicy, chargeAddress, chargeApiKey, clientAddress, rateLimitPolicy, type RateLimitPolicy } from "./rate-limit.ts";
 import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
 import { insertOutboxEvent } from "./activity-outbox.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase, TaskTransaction } from "./database.ts";
@@ -286,16 +286,21 @@ export function createTaskServer(
   database: TaskDatabase,
   parseTask?: TaskParser,
   secureCookies = false,
-  { cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now, trustProxyHops = 0 }: {
+  {
+    cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now, trustProxyHops = 0,
+    keyRateLimit = rateLimitPolicy, addressRateLimit = addressRateLimitPolicy,
+  }: {
     cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder; activity?: ActivityStore;
     /** The clock for API keys (expiry, rate limits). Tests pass their own. */
     now?: () => number;
     /** How many proxies in front of the app append to X-Forwarded-For. 0 (local) ignores the header. */
     trustProxyHops?: number;
+    /** The API's rate limits. Only a local load test changes them (see rateLimitPolicyFromEnv). */
+    keyRateLimit?: RateLimitPolicy; addressRateLimit?: RateLimitPolicy;
   } = {},
 ) {
   const accounts = createAccountStore(database);
-  const apiKeys = createApiKeyStore(database, now);
+  const apiKeys = createApiKeyStore(database, now, keyRateLimit);
   const loginRetryAfter = createLoginRateLimiter();
   const sessions = createSessionStore(database, secureCookies, (sessionHash) => taskSockets.closeSession(sessionHash));
   const drafts = createSmartAddDraftStore();
@@ -667,7 +672,7 @@ export function createTaskServer(
         }
         // The backstop limit per address, before anything else: it also covers made-up keys.
         reportForwardedFor(request);
-        const byAddress = await chargeAddress(database, clientAddress(request, trustProxyHops), now());
+        const byAddress = await chargeAddress(database, clientAddress(request, trustProxyHops), now(), addressRateLimit);
         if (!byAddress.allowed) {
           response.setHeader("Retry-After", byAddress.retryAfterSeconds);
           sendJson(response, 429, {
@@ -681,8 +686,8 @@ export function createTaskServer(
         // Every request by a key costs a token from that key's bucket, and is counted.
         // (Calls with the session cookie are the person in the browser: no bucket.)
         if (apiCaller.keyId !== undefined) {
-          const limit = await chargeApiKey(database, apiCaller.keyId, now());
-          response.setHeader("X-RateLimit-Limit", rateLimitPolicy.capacity);
+          const limit = await chargeApiKey(database, apiCaller.keyId, now(), keyRateLimit);
+          response.setHeader("X-RateLimit-Limit", keyRateLimit.capacity);
           response.setHeader("X-RateLimit-Remaining", limit.remaining);
           response.setHeader("X-RateLimit-Reset", limit.resetSeconds);
           if (!limit.allowed) {

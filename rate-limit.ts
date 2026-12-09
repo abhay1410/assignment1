@@ -126,6 +126,21 @@ export const addressRateLimitPolicy = {
   refillPerSecond: 2,
 };
 
+export type RateLimitPolicy = { capacity: number; refillPerSecond: number };
+
+/**
+ * A policy from the environment, for load testing on your own machine: for example
+ * API_KEY_RATE_LIMIT="100000,100000" (burst, per second). Raising the numbers keeps every
+ * request paying for the limiter's transaction, so a load test still measures its cost.
+ * Never set these on Render: the defaults are the published limits.
+ */
+export function rateLimitPolicyFromEnv(value: string | undefined, fallback: RateLimitPolicy): RateLimitPolicy {
+  if (!value?.trim()) return fallback;
+  const [capacity, refillPerSecond] = value.split(",").map((part) => Number(part.trim()));
+  if (!(capacity >= 1 && refillPerSecond > 0)) throw new Error(`A rate limit must look like "burst,perSecond", not "${value}".`);
+  return { capacity, refillPerSecond };
+}
+
 /**
  * The caller's address. Behind a proxy (Render's load balancer) the socket's address is the
  * proxy's, and the real one is in X-Forwarded-For. Anyone can send that header, so we only

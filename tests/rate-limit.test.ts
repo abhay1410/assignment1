@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { openTaskDatabase, useSqliteDatabase, type TaskDatabase } from "../database.ts";
 import { openPostgresDatabase } from "../postgres.ts";
 import type { IncomingMessage } from "node:http";
-import { chargeAddress, chargeApiKey, clientAddress, purgeRateLimitRows, takeToken } from "../rate-limit.ts";
+import { chargeAddress, chargeApiKey, clientAddress, purgeRateLimitRows, rateLimitPolicy, rateLimitPolicyFromEnv, takeToken } from "../rate-limit.ts";
 import { startApiServer, testClock } from "./api-helpers.ts";
 import { createScratchPostgres } from "./scratch-postgres.ts";
 
@@ -255,4 +255,13 @@ test("The key list shows what is left of each bucket right now, and looking does
 
   clock.advance(60_000);
   assert.deepEqual(await remaining(), { limit: 10, remaining: 10, reset_seconds: 0 }, "full again, never more");
+});
+
+test("A local load test can raise the limits through the environment, and a typo fails loudly", () => {
+  assert.equal(rateLimitPolicyFromEnv(undefined, rateLimitPolicy), rateLimitPolicy, "unset: the published limits");
+  assert.equal(rateLimitPolicyFromEnv("  ", rateLimitPolicy), rateLimitPolicy);
+  assert.deepEqual(rateLimitPolicyFromEnv("1000, 500", rateLimitPolicy), { capacity: 1000, refillPerSecond: 500 });
+  for (const bad of ["lots", "0,1", "10,0", "10"]) {
+    assert.throws(() => rateLimitPolicyFromEnv(bad, rateLimitPolicy), /burst,perSecond/, bad);
+  }
 });

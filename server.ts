@@ -1,5 +1,6 @@
 import { openConfiguredActivityStore } from "./activity-config.ts";
 import { createTaskServer } from "./app.ts";
+import { addressRateLimitPolicy, rateLimitPolicyFromEnv, rateLimitPolicy } from "./rate-limit.ts";
 import { openConfiguredDatabase } from "./database-config.ts";
 import { createLocalEmbedder } from "./embeddings.ts";
 import { createGroqTaskParser } from "./smart-add.ts";
@@ -14,6 +15,9 @@ const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_
   activity: activity?.store,
   // Behind a load balancer (Render), set TRUST_PROXY_HOPS so the per-address API limit sees real addresses.
   trustProxyHops: Number(process.env.TRUST_PROXY_HOPS ?? 0) || 0,
+  // Only for load tests on your own machine ("Load testing" in the README): raise, never remove.
+  keyRateLimit: rateLimitPolicyFromEnv(process.env.API_KEY_RATE_LIMIT, rateLimitPolicy),
+  addressRateLimit: rateLimitPolicyFromEnv(process.env.API_ADDRESS_RATE_LIMIT, addressRateLimitPolicy),
 });
 
 function stop() {
