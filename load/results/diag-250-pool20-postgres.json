@@ -1,0 +1,161 @@
+{
+  "label": "diag-250-pool20",
+  "samples": 50,
+  "connections": {
+    "active, waiting on Lock:tuple": 15.8,
+    "active, waiting on Lock:transactionid": 1.8,
+    "idle in transaction": 1.4,
+    "idle": 0.5,
+    "active": 0.3,
+    "active, waiting on IO:WalSync": 0.2,
+    "active, waiting on LWLock:WALWrite": 0,
+    "active, waiting on Client:ClientRead": 0
+  },
+  "waitingForLocks": {
+    "SELECT bucket_tokens, bucket_updated_ms FROM api_keys WHERE id = $1 FOR UPDATE": 13.2,
+    "SELECT tokens, updated_ms FROM rate_limit_buckets WHERE name = $1 FOR UPDATE": 4.2,
+    "INSERT INTO rate_limit_buckets (name, tokens, updated_ms) VALUES ($1, $2, $3) ON CONFLICT ": 0.1
+  },
+  "tableChanges": [
+    {
+      "table": "activity_outbox",
+      "inserted": 1663,
+      "updated": 0,
+      "hotUpdated": 0,
+      "deleted": 0,
+      "liveRows": 2061,
+      "deadRows": 0
+    },
+    {
+      "table": "api_key_usage",
+      "inserted": 0,
+      "updated": 10741,
+      "hotUpdated": 10734,
+      "deleted": 0,
+      "liveRows": 1,
+      "deadRows": 635
+    },
+    {
+      "table": "api_keys",
+      "inserted": 0,
+      "updated": 10741,
+      "hotUpdated": 10416,
+      "deleted": 0,
+      "liveRows": 1,
+      "deadRows": 734
+    },
+    {
+      "table": "jobs",
+      "inserted": 663,
+      "updated": 0,
+      "hotUpdated": 0,
+      "deleted": 500,
+      "liveRows": 560,
+      "deadRows": 500
+    },
+    {
+      "table": "rate_limit_buckets",
+      "inserted": 0,
+      "updated": 10724,
+      "hotUpdated": 10577,
+      "deleted": 0,
+      "liveRows": 1,
+      "deadRows": 323
+    },
+    {
+      "table": "tasks",
+      "inserted": 663,
+      "updated": 500,
+      "hotUpdated": 445,
+      "deleted": 500,
+      "liveRows": 559,
+      "deadRows": 913
+    }
+  ],
+  "slowestStatementsByTotalTime": [
+    {
+      "query": "SELECT bucket_tokens, bucket_updated_ms FROM api_keys WHERE id = $1 FOR UPDATE",
+      "calls": "10555",
+      "total_ms": "304241.2",
+      "mean_ms": "28.824",
+      "max_ms": "394.1"
+    },
+    {
+      "query": "SELECT tokens, updated_ms FROM rate_limit_buckets WHERE name = $1 FOR UPDATE",
+      "calls": "10518",
+      "total_ms": "129441.5",
+      "mean_ms": "12.307",
+      "max_ms": "91.8"
+    },
+    {
+      "query": "INSERT INTO rate_limit_buckets (name, tokens, updated_ms) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING",
+      "calls": "10509",
+      "total_ms": "2493.4",
+      "mean_ms": "0.237",
+      "max_ms": "2.0"
+    },
+    {
+      "query": "UPDATE api_keys SET bucket_tokens = $2, bucket_updated_ms = $3, last_used_at = $4, request_count = request_cou",
+      "calls": "10555",
+      "total_ms": "173.5",
+      "mean_ms": "0.016",
+      "max_ms": "0.7"
+    },
+    {
+      "query": "INSERT INTO api_key_usage (key_id, day, request_count) VALUES ($1, $2, $3) ON CONFLICT (key_id, day) DO UPDATE",
+      "calls": "10555",
+      "total_ms": "166.2",
+      "mean_ms": "0.016",
+      "max_ms": "0.1"
+    },
+    {
+      "query": "UPDATE rate_limit_buckets SET tokens = $2, updated_ms = $3 WHERE name = $1",
+      "calls": "10519",
+      "total_ms": "124.2",
+      "mean_ms": "0.012",
+      "max_ms": "0.1"
+    },
+    {
+      "query": "SELECT id, title, description, status, created_at, ai_generated, remind_at FROM tasks WHERE user_id = $1 AND (",
+      "calls": "346",
+      "total_ms": "85.5",
+      "mean_ms": "0.247",
+      "max_ms": "0.5"
+    },
+    {
+      "query": "INSERT INTO tasks (user_id, title, description, status, ai_generated, remind_at) VALUES ($1, $2, $3, $4, $5, $",
+      "calls": "726",
+      "total_ms": "84.7",
+      "mean_ms": "0.117",
+      "max_ms": "0.5"
+    },
+    {
+      "query": "SELECT id, user_id, scopes, expires_at, revoked_at FROM api_keys WHERE key_hash = $1",
+      "calls": "10563",
+      "total_ms": "79.8",
+      "mean_ms": "0.008",
+      "max_ms": "0.1"
+    },
+    {
+      "query": "INSERT INTO activity_outbox (user_id, event, created_at, run_at) VALUES ($1, $2, $3, $4)",
+      "calls": "1726",
+      "total_ms": "76.9",
+      "mean_ms": "0.045",
+      "max_ms": "0.2"
+    },
+    {
+      "query": "INSERT INTO jobs (type, task_id, payload, run_at) VALUES ('embed_task', NEW.id, json_build_object('task_id', N",
+      "calls": "726",
+      "total_ms": "36.5",
+      "mean_ms": "0.050",
+      "max_ms": "0.3"
+    },
+    {
+      "query": "DELETE FROM tasks WHERE id = CAST($1 AS BIGINT) AND user_id = $2 RETURNING id, title, description, status, cre",
+      "calls": "500",
+      "total_ms": "22.8",
+      "mean_ms": "0.046",
+      "max_ms": "0.3"
+    }
+  ]
+}

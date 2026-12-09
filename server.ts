@@ -20,6 +20,26 @@ const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_
   addressRateLimit: rateLimitPolicyFromEnv(process.env.API_ADDRESS_RATE_LIMIT, addressRateLimitPolicy),
 });
 
+// Load test diagnostics ("Load testing" in the README): once a second, how busy the process and
+// its database pool are. Off unless asked for.
+if (process.env.LOAD_DIAGNOSTICS === "1") {
+  const { monitorEventLoopDelay } = await import("node:perf_hooks");
+  const loopDelay = monitorEventLoopDelay({ resolution: 10 });
+  loopDelay.enable();
+  let cpu = process.cpuUsage();
+  setInterval(() => {
+    const used = process.cpuUsage(cpu);
+    cpu = process.cpuUsage();
+    console.info("diagnostics " + JSON.stringify({
+      at: new Date().toISOString(),
+      cpuPercent: Math.round((used.user + used.system) / 10_000),
+      eventLoopDelayP99Ms: Math.round(loopDelay.percentile(99) / 1e5) / 10,
+      pool: database.poolStats?.(),
+    }));
+    loopDelay.reset();
+  }, 1_000).unref();
+}
+
 function stop() {
   if (!server.listening) return;
   server.closeTaskSockets();

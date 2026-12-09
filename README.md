@@ -731,6 +731,39 @@ The required stages are 10, 50, 100 and 250 clients; 1 and 5 are added because t
 
 Run first, 250 clients are just as slow, so concurrency itself is what hurts. But this run also shows a second effect: 10 clients after the heavy stages did 451 requests a second, against 660 on a fresh database. The server gets slower the more requests it has served. Both effects are leads for finding the bottleneck, below.
 
+### Finding the bottleneck
+
+Measured during a 250-client run, from three sides at once:
+
+- **The app** (`LOAD_DIAGNOSTICS=1`): once a second, the PostgreSQL pool's state, the process's CPU and the event loop's delay.
+- **PostgreSQL** ([`load/sample-postgres.ts`](load/sample-postgres.ts)): every 500 ms, what each of the app's connections is doing and, if it is waiting, on what.
+- **Time per statement**, from `pg_stat_statements` (the test container runs with `-c shared_preload_libraries=pg_stat_statements`).
+
+What they showed ([`diag-250-postgres.json`](load/results/diag-250-postgres.json)):
+
+| Where | What it showed |
+| --- | --- |
+| App pool | All 5 connections in use and **245 requests waiting** for one, the whole run. |
+| App CPU | 35 to 40% of one core, event loop delay 11 ms. The app is not short of CPU. |
+| PostgreSQL connections | Of the 5: **2.9 waiting for a row lock**, 1.4 idle in a transaction (holding a lock while Node prepares the next statement), 0.1 actually running a query. |
+| Which locks | The rate limiter's `SELECT … FROM api_keys WHERE id = $1 FOR UPDATE` (2.1 connections) and `SELECT … FROM rate_limit_buckets … FOR UPDATE` (0.7). |
+| Time per statement (25 s window) | Those two locking reads: **75 s** of database time. Every other statement together, including all task inserts, updates and deletes and the key lookup: under 1 s. List reads do not appear at all: the task list cache answers them. |
+
+**The bottleneck is the rate limiter's locking transaction, not the pool.** Every request from a key goes through two short transactions that each lock one hot row: the key's row (its token bucket) and the caller's address bucket. Each is a read, a decision in Node, then a write, so the lock is held across several round trips between Node and PostgreSQL. All the load test's requests use one key from one address, so they line up for those two rows one at a time. The waiting requests hold pool connections while they wait, so the pool fills up, and everything else, including reads that need no lock at all, queues behind them. That is also why throughput falls instead of levelling off: with more clients, Node takes longer to come back to a transaction that is holding a lock, so each holder keeps the lock longer.
+
+This is the cost the Day 11 section predicted ("a very busy key becomes a queue"), now measured.
+
+**Checking it is not the pool.** If the pool were the limit, a bigger pool would help. The same 250-client run with the pool raised from 5 to 20 connections ([`diag-250-pool20-postgres.json`](load/results/diag-250-pool20-postgres.json)):
+
+| Pool | Requests/s | p99 | Connections waiting on a row lock |
+| ---: | ---: | ---: | ---: |
+| 5 | 307 | 1,237 ms | 2.9 of 5 |
+| 20 | 406 | 1,144 ms | 17.6 of 20 |
+
+Four times the connections, and p99 barely moves: the extra connections join the same line for the same rows. (The pool went back to 5; that was an experiment, not the fix.)
+
+**The slowdown over time** fits the same picture. In 25 seconds each hot row was rewritten about 7,900 times, leaving hundreds of dead row versions behind on tables with one live row each (`api_keys`: 1 live, 458 dead). PostgreSQL cleans those up in the background, but until it does, each lock and update has more to step over. Fewer, shorter transactions on those rows help with both.
+
 ## Run the tests
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.
