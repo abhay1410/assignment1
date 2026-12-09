@@ -1,0 +1,164 @@
+{
+  "label": "diag-250-after",
+  "samples": 50,
+  "connections": {
+    "idle": 2.6,
+    "active, waiting on Lock:transactionid": 0.7,
+    "active": 0.7,
+    "active, waiting on IO:WalSync": 0.5,
+    "idle in transaction": 0.2,
+    "active, waiting on Lock:tuple": 0.2,
+    "active, waiting on LWLock:WALWrite": 0.1,
+    "active, waiting on LWLock:LockManager": 0,
+    "active, waiting on IO:DataFileExtend": 0,
+    "active, waiting on Client:ClientRead": 0,
+    "active, waiting on IO:WalWrite": 0
+  },
+  "waitingForLocks": {
+    "UPDATE api_keys SET bucket_tokens = (CASE WHEN COALESCE(bucket_tokens, CAST($3 AS DOUBLE P": 0.4,
+    "INSERT INTO rate_limit_buckets (name, tokens, updated_ms) VALUES ($1, CAST($3 AS DOUBLE PR": 0.3,
+    "INSERT INTO api_key_usage (key_id, day, request_count) VALUES ($1, $2, 1) ON CONFLICT (key": 0.2
+  },
+  "tableChanges": [
+    {
+      "table": "activity_outbox",
+      "inserted": 3556,
+      "updated": 0,
+      "hotUpdated": 0,
+      "deleted": 0,
+      "liveRows": 4765,
+      "deadRows": 0
+    },
+    {
+      "table": "api_key_usage",
+      "inserted": 0,
+      "updated": 23940,
+      "hotUpdated": 23871,
+      "deleted": 0,
+      "liveRows": 1,
+      "deadRows": 653
+    },
+    {
+      "table": "api_keys",
+      "inserted": 0,
+      "updated": 24099,
+      "hotUpdated": 23469,
+      "deleted": 0,
+      "liveRows": 0,
+      "deadRows": 749
+    },
+    {
+      "table": "jobs",
+      "inserted": 1250,
+      "updated": 0,
+      "hotUpdated": 0,
+      "deleted": 1250,
+      "liveRows": 275,
+      "deadRows": 1051
+    },
+    {
+      "table": "rate_limit_buckets",
+      "inserted": 0,
+      "updated": 24141,
+      "hotUpdated": 23902,
+      "deleted": 0,
+      "liveRows": 1,
+      "deadRows": 606
+    },
+    {
+      "table": "tasks",
+      "inserted": 1250,
+      "updated": 1056,
+      "hotUpdated": 1011,
+      "deleted": 1250,
+      "liveRows": 275,
+      "deadRows": 1141
+    }
+  ],
+  "slowestStatementsByTotalTime": [
+    {
+      "query": "UPDATE api_keys SET bucket_tokens = (CASE WHEN COALESCE(bucket_tokens, CAST($3 AS DOUBLE PRECISION)) + (CASE W",
+      "calls": "24250",
+      "total_ms": "13273.9",
+      "mean_ms": "0.547",
+      "max_ms": "6.3"
+    },
+    {
+      "query": "INSERT INTO rate_limit_buckets (name, tokens, updated_ms) VALUES ($1, CAST($3 AS DOUBLE PRECISION) - $5, $2) O",
+      "calls": "24286",
+      "total_ms": "12062.5",
+      "mean_ms": "0.497",
+      "max_ms": "7.0"
+    },
+    {
+      "query": "INSERT INTO api_key_usage (key_id, day, request_count) VALUES ($1, $2, $3) ON CONFLICT (key_id, day) DO UPDATE",
+      "calls": "24271",
+      "total_ms": "8164.5",
+      "mean_ms": "0.336",
+      "max_ms": "8.3"
+    },
+    {
+      "query": "INSERT INTO activity_outbox (user_id, event, created_at, run_at) VALUES ($1, $2, $3, $4)",
+      "calls": "3500",
+      "total_ms": "148.3",
+      "mean_ms": "0.042",
+      "max_ms": "0.2"
+    },
+    {
+      "query": "SELECT id, user_id, scopes, expires_at, revoked_at FROM api_keys WHERE key_hash = $1",
+      "calls": "24250",
+      "total_ms": "145.8",
+      "mean_ms": "0.006",
+      "max_ms": "0.1"
+    },
+    {
+      "query": "INSERT INTO tasks (user_id, title, description, status, ai_generated, remind_at) VALUES ($1, $2, $3, $4, $5, $",
+      "calls": "1250",
+      "total_ms": "132.3",
+      "mean_ms": "0.106",
+      "max_ms": "0.4"
+    },
+    {
+      "query": "INSERT INTO jobs (type, task_id, payload, run_at) VALUES ($20, NEW.id, json_build_object($21, NEW.id, $22, NEW",
+      "calls": "1250",
+      "total_ms": "60.1",
+      "mean_ms": "0.048",
+      "max_ms": "0.3"
+    },
+    {
+      "query": "DELETE FROM tasks WHERE id = CAST($1 AS BIGINT) AND user_id = $2 RETURNING id, title, description, status, cre",
+      "calls": "1250",
+      "total_ms": "53.2",
+      "mean_ms": "0.043",
+      "max_ms": "0.2"
+    },
+    {
+      "query": "UPDATE tasks SET title = COALESCE($1, title), description = CASE WHEN $2 = $9 THEN $3 ELSE description END, st",
+      "calls": "1000",
+      "total_ms": "43.2",
+      "mean_ms": "0.043",
+      "max_ms": "0.1"
+    },
+    {
+      "query": "SELECT 1 FROM ONLY \"public\".\"users\" x WHERE \"id\" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x",
+      "calls": "4750",
+      "total_ms": "24.2",
+      "mean_ms": "0.005",
+      "max_ms": "0.1"
+    },
+    {
+      "query": "DELETE FROM ONLY \"public\".\"jobs\" WHERE $1 OPERATOR(pg_catalog.=) \"task_id\"",
+      "calls": "1250",
+      "total_ms": "17.8",
+      "mean_ms": "0.014",
+      "max_ms": "0.1"
+    },
+    {
+      "query": "SELECT $2 FROM ONLY \"public\".\"tasks\" x WHERE \"id\" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x",
+      "calls": "1250",
+      "total_ms": "14.5",
+      "mean_ms": "0.012",
+      "max_ms": "0.1"
+    }
+  ]
+}

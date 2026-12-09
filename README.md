@@ -382,8 +382,8 @@ Keys are managed only by a signed-in person, never by another key, so a leaked k
 
 - **Keys are hashed with SHA-256, not bcrypt.** Passwords use bcrypt because it is slow, which makes guessing a weak password expensive. A key is 32 random bytes (2^256 possibilities), so there is nothing to guess, and a fast hash is just as safe. It also lets every request find its key with one indexed lookup. If the database leaked, the hashes could not be used to call the API.
 - **Keys, not JWTs.** A signed token is checked without the database, which is also why it cannot be revoked before it expires. Looking up the key on every request is what makes revoking instant.
-- **The rate limit lives in the database.** Each key's row stores two numbers: tokens left and when. The refill is worked out from the time that has passed, so nothing ticks in the background. The limit survives a restart and is shared by every instance of the app. On PostgreSQL the row is locked during the update, so two requests at the same moment cannot both take the last token.
-- **The cost of that lock, and how it would scale.** Locking the key's row makes every request by one key wait its turn: a very busy key becomes a queue, one short transaction at a time, and each request pays a database write before it does any work. At this app's limit (10 at once, 1 a second) that queue never grows past a few requests, so correctness wins. With a much higher limit or much more traffic, I would move the bucket out of the database row: keep the token count in Redis and take tokens with one atomic command (a small Lua script doing the same arithmetic), so requests never wait on a row lock. Usage counting would move off the request path too: each instance adds to counters in memory and flushes them every few seconds with one `UPDATE ... SET request_count = request_count + n` per key, and one upsert per key per day. The price is that a crash can lose a few seconds of counts and the limit can be slightly loose between instances, which is fine for metering but is why the limit itself would live in Redis and not in memory.
+- **The rate limit lives in the database.** Each key's row stores two numbers: tokens left and when. The refill is worked out from the time that has passed, so nothing ticks in the background. The limit survives a restart and is shared by every instance of the app. A token is taken with one `UPDATE … WHERE` at least one token is available, and the database does the refill arithmetic itself; PostgreSQL locks the row for that one statement, so two requests at the same moment cannot both take the last token.
+- **The cost of that lock, and how it would scale.** Locking the key's row makes every request by one key wait its turn: a very busy key becomes a queue, and each request pays a database write before it does any work. The first version held the lock across a whole read-decide-write transaction, and the [load test](#load-testing) measured exactly this queue; taking the token in one statement made it about 2.5 times faster under load. At this app's limit (10 at once, 1 a second) the queue never grows past a few requests, so correctness wins. With a much higher limit or much more traffic, I would move the bucket out of the database row: keep the token count in Redis and take tokens with one atomic command (a small Lua script doing the same arithmetic), so requests never wait on a row lock. Usage counting would move off the request path too: each instance adds to counters in memory and flushes them every few seconds with one `UPDATE ... SET request_count = request_count + n` per key, and one upsert per key per day. The price is that a crash can lose a few seconds of counts and the limit can be slightly loose between instances, which is fine for metering but is why the limit itself would live in Redis and not in memory.
 - **Why a second limit per address.** The key limit alone has two gaps. Keys are free, so someone could make ten keys and get ten times the limit. And requests with made-up keys never reach a key's bucket at all, yet each one costs a database lookup. The address limit is checked first, before the key is even looked up, and closes both gaps. It is deliberately looser than the key limit, because many honest people can share one address (an office, a university, a mobile network), so a strict limit would punish them for each other. Addresses are stored only as SHA-256 hashes, and the worker deletes a bucket once it would be full again.
 - **Trusting `X-Forwarded-For` safely.** Behind Render's load balancer, every connection comes from the balancer, and the caller's real address is in `X-Forwarded-For`. Clients can send that header too, with anything in it, so the app trusts only the entries added by its own proxies: the last `TRUST_PROXY_HOPS` of them. Locally that setting is `0` and the header is ignored. The first time the app sees the header while it is ignored, it logs how many entries it had, which tells you the number to set.
 
@@ -763,6 +763,42 @@ This is the cost the Day 11 section predicted ("a very busy key becomes a queue"
 Four times the connections, and p99 barely moves: the extra connections join the same line for the same rows. (The pool went back to 5; that was an experiment, not the fix.)
 
 **The slowdown over time** fits the same picture. In 25 seconds each hot row was rewritten about 7,900 times, leaving hundreds of dead row versions behind on tables with one live row each (`api_keys`: 1 live, 458 dead). PostgreSQL cleans those up in the background, but until it does, each lock and update has more to step over. Fewer, shorter transactions on those rows help with both.
+
+### The fix: take a token in one statement
+
+One change, in one place: how the rate limiter takes a token ([`rate-limit.ts`](rate-limit.ts)). Before, it read the bucket with `SELECT … FOR UPDATE`, did the arithmetic in Node, and wrote the result back, all inside a transaction, so the row stayed locked across several round trips between Node and PostgreSQL. Now the database does the same arithmetic inside one statement:
+
+```sql
+UPDATE api_keys
+SET bucket_tokens = <tokens refilled for the time passed> - 1, bucket_updated_ms = $now, …
+WHERE id = $1 AND <tokens refilled for the time passed> >= 1
+RETURNING bucket_tokens
+```
+
+A row back means the request may go ahead; no row means the bucket is empty, and a second statement records the refused call and works out `Retry-After`. The row is still locked, so two requests cannot both take the last token (one that had to wait re-checks the `WHERE` against the newest version of the row), but only for one statement instead of a whole transaction. The address bucket uses the same helper as an `INSERT … ON CONFLICT DO UPDATE … WHERE`, which also creates the bucket on an address's first request. The existing test that fires 25 requests at once at a 10-token bucket still lets exactly 10 through, on SQLite and on PostgreSQL.
+
+What it gives up: the usage count is now a separate statement, so a crash between the two could miss counting one request. That is fine for metering.
+
+### Before and after
+
+The same ramp, same stages in the same order, fresh database each time ([`ramp-before.json`](load/results/ramp-before.json), [`ramp-after.json`](load/results/ramp-after.json)):
+
+| Clients | Requests/s | p50 | p95 | p99 | Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 190 → 296 (1.6×) | 5.0 → 3.0 ms | 6.9 → 5.3 ms | 7.5 → 6.9 ms (−8%) | 0% → 0% |
+| 5 | 633 → 1,301 (2.1×) | 7.5 → 3.4 ms | 10.6 → 5.8 ms | 16.4 → 7.6 ms (−54%) | 0% → 0% |
+| 10 | 660 → 1,372 (2.1×) | 14.8 → 6.8 ms | 19.8 → 10.3 ms | 22.2 → 11.3 ms (−49%) | 0% → 0% |
+| 50 | 567 → 1,106 (2.0×) | 86.2 → 43.1 ms | 106 → 57.9 ms | 127 → 62.6 ms (−51%) | 0% → 0% |
+| 100 | 393 → 1,048 (2.7×) | 251 → 89.0 ms | 324 → 122 ms | 354 → 129 ms (−64%) | 0% → 0% |
+| 250 | 340 → 895 (2.6×) | 736 → 286 ms | 950 → 338 ms | 1,071 → 376 ms (−65%) | 0% → 0% |
+
+![p99 latency against concurrent clients, before and after the fix. Before climbs to 1,071 ms at 250 clients; after reaches 376 ms.](load/p99-by-clients.svg)
+
+The chart is drawn from the saved results by [`load/chart.ts`](load/chart.ts) (`node load/chart.ts`).
+
+Throughput doubles at every load, and p99 roughly halves from 5 clients up, falling by two thirds at 100 and 250. The knee is still between 5 and 10 clients, but it now sits at about 1,350 requests a second instead of 650, and below 250 clients p99 stays under 130 ms.
+
+**What the time goes to now.** The same 250-client diagnostic run after the fix ([`diag-250-after-postgres.json`](load/results/diag-250-after-postgres.json)): in the same 25 seconds PostgreSQL handled three times as many requests (24,250 against 7,941), connections waiting on a row lock fell from 2.9 of 5 to 0.9, and each rate limit statement takes about half a millisecond. The pool is still full with 245 requests waiting, but now for a different reason: each request makes four short trips to the database one after another (address bucket, key lookup, key bucket, usage count), each its own commit, and PostgreSQL sees the connections idle between them for much of the time while Node gets round to the next one. That makes the next fix one to measure rather than guess, as before: fewer round trips per request (the key lookup, bucket and usage count in one statement), and only then a pool sized from that data.
 
 ## Run the tests
 

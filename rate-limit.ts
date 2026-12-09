@@ -51,15 +51,37 @@ export function takeToken(tokens: number | null, updatedMs: number | null, nowMs
   const available = Math.min(capacity, (tokens ?? capacity) + elapsedSeconds * refillPerSecond);
   const allowed = available >= 1;
   const left = allowed ? available - 1 : available;
+  return { tokens: left, result: rateLimitResult(left, allowed, policy) };
+}
+
+/** What a caller is told, from the tokens left in the bucket after the request. */
+function rateLimitResult(left: number, allowed: boolean, policy: RateLimitPolicy): RateLimitResult {
   return {
-    tokens: left,
-    result: {
-      allowed,
-      remaining: Math.floor(left),
-      resetSeconds: Math.ceil((capacity - left) / refillPerSecond),
-      retryAfterSeconds: allowed ? 0 : Math.ceil((1 - left) / refillPerSecond),
-    } satisfies RateLimitResult,
+    allowed,
+    remaining: Math.floor(left),
+    resetSeconds: Math.ceil((policy.capacity - left) / policy.refillPerSecond),
+    retryAfterSeconds: allowed ? 0 : Math.ceil((1 - left) / policy.refillPerSecond),
   };
+}
+
+// ---- Taking a token in one statement ---------------------------------------------------------
+// The first version read the bucket (SELECT ... FOR UPDATE), did the arithmetic in Node, and wrote
+// it back, all in one transaction. That holds the row's lock across several round trips between
+// Node and the database, and every request from one key queues for that row: the load test found
+// it was where nearly all the database's time went ("Load testing" in the README).
+//
+// Now the database does the same arithmetic inside a single UPDATE: "refill, and take a token
+// WHERE at least one is available". PostgreSQL still locks the row, so two requests cannot both
+// take the last token (a request that had to wait re-checks the WHERE on the newest version of the
+// row), but only for the length of one statement. The SQL below is takeToken's formula.
+
+/** Tokens in the bucket now, refilled for the time since it was last touched: $2 now, $3 capacity, $4 per second. */
+function availableNow(tokens: string, updatedMs: string) {
+  const now = "CAST($2 AS BIGINT)";
+  const capacity = "CAST($3 AS DOUBLE PRECISION)";
+  const refilled = `COALESCE(${tokens}, ${capacity}) + (CASE WHEN ${updatedMs} IS NULL OR ${now} <= ${updatedMs} THEN 0 ` +
+    `ELSE (${now} - ${updatedMs}) / 1000.0 END) * CAST($4 AS DOUBLE PRECISION)`;
+  return `(CASE WHEN ${refilled} > ${capacity} THEN ${capacity} ELSE ${refilled} END)`;
 }
 
 /**
@@ -78,37 +100,31 @@ export function peekBucket(tokens: number | null, updatedMs: number | null, nowM
 }
 
 /**
- * One API request by a key: refills and takes a token, and meters the call (last_used_at and
- * request_count), all in one transaction. On PostgreSQL the row is locked (FOR UPDATE), so two
- * requests at the same moment cannot both take the last token. SQLite runs one write
- * transaction at a time anyway.
+ * One API request by a key: refills and takes a token in one UPDATE, and meters the call
+ * (last_used_at, request_count, today's usage row). Refused calls are metered too.
  */
 export async function chargeApiKey(database: TaskDatabase, keyId: number, nowMs: number, policy = rateLimitPolicy) {
-  const lock = database.dialect === "postgres" ? "FOR UPDATE" : "";
-  return database.withTransaction(async (tx) => {
-    const [row] = await tx.query(`SELECT bucket_tokens, bucket_updated_ms FROM api_keys WHERE id = $1 ${lock}`, [keyId]);
-    const stored = row?.bucket_tokens;
-    const { tokens, result } = takeToken(
-      stored === null || stored === undefined ? null : Number(stored),
-      row?.bucket_updated_ms === null || row?.bucket_updated_ms === undefined ? null : Number(row.bucket_updated_ms),
-      nowMs,
-      policy,
-    );
-    // Every call is metered, refused ones too: they are calls, and seeing them helps a developer
-    // notice a script that is hammering the API.
-    await tx.query(
-      `UPDATE api_keys SET bucket_tokens = $2, bucket_updated_ms = $3, last_used_at = $4, request_count = request_count + 1
-        WHERE id = $1`,
-      [keyId, tokens, nowMs, new Date(nowMs).toISOString()],
-    );
-    // And today's row for GET /api/v1/usage: made by the first call of the day, then counted up.
-    await tx.query(
-      `INSERT INTO api_key_usage (key_id, day, request_count) VALUES ($1, $2, 1)
-        ON CONFLICT (key_id, day) DO UPDATE SET request_count = api_key_usage.request_count + 1`,
-      [keyId, usageDay(nowMs)],
-    );
-    return result;
-  });
+  const values = [keyId, nowMs, policy.capacity, policy.refillPerSecond, new Date(nowMs).toISOString()];
+  const available = availableNow("bucket_tokens", "bucket_updated_ms");
+  // In an UPDATE, every expression sees the row as it was before it, so `available` uses the old time.
+  const meter = "bucket_updated_ms = $2, last_used_at = $5, request_count = request_count + 1";
+  let [row] = await database.query(
+    `UPDATE api_keys SET bucket_tokens = ${available} - 1, ${meter} WHERE id = $1 AND ${available} >= 1 RETURNING bucket_tokens`,
+    values);
+  const allowed = row !== undefined;
+  if (!allowed) {
+    // Empty bucket: record the refill and the refused call, and tell the caller when to come back.
+    [row] = await database.query(`UPDATE api_keys SET bucket_tokens = ${available}, ${meter} WHERE id = $1 RETURNING bucket_tokens`, values);
+  }
+  // Every call is metered, refused ones too: they are calls, and seeing them helps a developer
+  // notice a script that is hammering the API. Today's row for GET /api/v1/usage is made by the
+  // first call of the day, then counted up.
+  await database.query(
+    `INSERT INTO api_key_usage (key_id, day, request_count) VALUES ($1, $2, 1)
+      ON CONFLICT (key_id, day) DO UPDATE SET request_count = api_key_usage.request_count + 1`,
+    [keyId, usageDay(nowMs)],
+  );
+  return rateLimitResult(Number(row?.bucket_tokens ?? 0), allowed, policy);
 }
 
 // ---- The second limit: per IP address -------------------------------------------------------
@@ -161,19 +177,21 @@ function addressBucketName(address: string) {
 }
 
 export async function chargeAddress(database: TaskDatabase, address: string, nowMs: number, policy = addressRateLimitPolicy) {
-  const name = addressBucketName(address);
-  const lock = database.dialect === "postgres" ? "FOR UPDATE" : "";
-  return database.withTransaction(async (tx) => {
-    // Make sure the row exists first (a full bucket), so that on PostgreSQL there is always a
-    // row to lock, even for the very first two requests from an address arriving together.
-    await tx.query(
-      "INSERT INTO rate_limit_buckets (name, tokens, updated_ms) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING",
-      [name, policy.capacity, nowMs]);
-    const [row] = await tx.query(`SELECT tokens, updated_ms FROM rate_limit_buckets WHERE name = $1 ${lock}`, [name]);
-    const { tokens, result } = takeToken(Number(row.tokens), Number(row.updated_ms), nowMs, policy);
-    await tx.query("UPDATE rate_limit_buckets SET tokens = $2, updated_ms = $3 WHERE name = $1", [name, tokens, nowMs]);
-    return result;
-  });
+  const values = [addressBucketName(address), nowMs, policy.capacity, policy.refillPerSecond];
+  const available = availableNow("rate_limit_buckets.tokens", "rate_limit_buckets.updated_ms");
+  // One statement: a first request from an address makes its bucket (full, minus this request);
+  // later ones refill and take a token, only WHERE one is available.
+  let [row] = await database.query(
+    `INSERT INTO rate_limit_buckets (name, tokens, updated_ms) VALUES ($1, CAST($3 AS DOUBLE PRECISION) - 1, $2)
+      ON CONFLICT (name) DO UPDATE SET tokens = ${available} - 1, updated_ms = $2
+      WHERE ${available} >= 1
+      RETURNING tokens`, values);
+  const allowed = row !== undefined;
+  if (!allowed) {
+    [row] = await database.query(
+      `UPDATE rate_limit_buckets SET tokens = ${available}, updated_ms = $2 WHERE name = $1 RETURNING tokens`, values);
+  }
+  return rateLimitResult(Number(row?.tokens ?? 0), allowed, policy);
 }
 
 /**

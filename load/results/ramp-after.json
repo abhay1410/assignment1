@@ -1,0 +1,141 @@
+{
+  "label": "ramp-after",
+  "target": "local",
+  "at": "2026-12-09T19:32:51.239Z",
+  "keyBurstLimit": 1000000,
+  "durationSeconds": 30,
+  "stages": [
+    {
+      "connections": 1,
+      "seconds": 30,
+      "responses": 8880,
+      "requestsPerSecond": 295.6,
+      "latencyMs": {
+        "p50": 3,
+        "p95": 5.3,
+        "p99": 6.9,
+        "max": 14.2,
+        "mean": 3.4
+      },
+      "statuses": {
+        "200": 7992,
+        "201": 444,
+        "204": 444
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 2.9
+    },
+    {
+      "connections": 5,
+      "seconds": 30,
+      "responses": 39045,
+      "requestsPerSecond": 1301,
+      "latencyMs": {
+        "p50": 3.4,
+        "p95": 5.8,
+        "p99": 7.6,
+        "max": 19.1,
+        "mean": 3.8
+      },
+      "statuses": {
+        "200": 35142,
+        "201": 1953,
+        "204": 1950
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 10.2
+    },
+    {
+      "connections": 10,
+      "seconds": 30,
+      "responses": 41169,
+      "requestsPerSecond": 1371.5,
+      "latencyMs": {
+        "p50": 6.8,
+        "p95": 10.3,
+        "p99": 11.3,
+        "max": 19.1,
+        "mean": 7.3
+      },
+      "statuses": {
+        "200": 37059,
+        "201": 2060,
+        "204": 2050
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 10
+    },
+    {
+      "connections": 50,
+      "seconds": 30.1,
+      "responses": 33350,
+      "requestsPerSecond": 1106.4,
+      "latencyMs": {
+        "p50": 43.1,
+        "p95": 57.9,
+        "p99": 62.6,
+        "max": 74.5,
+        "mean": 45.1
+      },
+      "statuses": {
+        "200": 30000,
+        "201": 1700,
+        "204": 1650
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 9.7
+    },
+    {
+      "connections": 100,
+      "seconds": 30.1,
+      "responses": 31556,
+      "requestsPerSecond": 1047.7,
+      "latencyMs": {
+        "p50": 89,
+        "p95": 121.9,
+        "p99": 128.7,
+        "max": 141.7,
+        "mean": 95.2
+      },
+      "statuses": {
+        "200": 28456,
+        "201": 1600,
+        "204": 1500
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 10.4
+    },
+    {
+      "connections": 250,
+      "seconds": 30.2,
+      "responses": 27000,
+      "requestsPerSecond": 895.1,
+      "latencyMs": {
+        "p50": 285.6,
+        "p95": 337.8,
+        "p99": 375.9,
+        "max": 402.4,
+        "mean": 277.9
+      },
+      "statuses": {
+        "200": 24250,
+        "201": 1500,
+        "204": 1250
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 10.7
+    }
+  ]
+}

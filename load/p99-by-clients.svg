@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-labelledby="title desc">
+<title id="title">p99 latency as clients increase, before and after the rate limiter fix</title>
+<desc id="desc">Local load test, 30 seconds per stage. At 250 clients p99 fell from 1,071 ms to 376 ms. Full numbers are in the README tables and load/results.</desc>
+<style>
+  svg { --surface: #ffffff; --text-primary: #191919; --text-secondary: #666666; --grid: #e6e6e6;
+        --before: #257de0; --after: #f47230; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  @media (prefers-color-scheme: dark) {
+    svg { --surface: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #333333;
+          --before: #338ced; --after: #e76624; }
+  }
+  .bg { fill: var(--surface); }
+  .title { fill: var(--text-primary); font-size: 17px; font-weight: 650; }
+  .subtitle { fill: var(--text-secondary); font-size: 12.5px; }
+  .grid { stroke: var(--grid); stroke-width: 1; }
+  .tick, .axis { fill: var(--text-secondary); font-size: 12px; }
+  .legend, .label { fill: var(--text-primary); font-size: 12.5px; }
+  .label { font-weight: 650; }
+  .value { fill: var(--text-secondary); font-size: 12px; }
+  .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .key { stroke-width: 2; stroke-linecap: round; }
+  .dot { stroke: var(--surface); stroke-width: 2; }
+  .before.line, .before.key { stroke: var(--before); } .before.dot { fill: var(--before); }
+  .after.line, .after.key { stroke: var(--after); } .after.dot { fill: var(--after); }
+</style>
+<rect class="bg" width="100%" height="100%" rx="8"/>
+<text class="title" x="72" y="34">p99 latency as clients increase</text>
+<text class="subtitle" x="72" y="54">Local load test of /api/v1, 30 s per stage, 85% reads. Lower is better.</text>
+<line class="grid" x1="72" x2="570" y1="378" y2="378"/>
+<text class="tick" x="62" y="382" text-anchor="end">0</text>
+<line class="grid" x1="72" x2="570" y1="331" y2="331"/>
+<text class="tick" x="62" y="335" text-anchor="end">200</text>
+<line class="grid" x1="72" x2="570" y1="284" y2="284"/>
+<text class="tick" x="62" y="288" text-anchor="end">400</text>
+<line class="grid" x1="72" x2="570" y1="237" y2="237"/>
+<text class="tick" x="62" y="241" text-anchor="end">600</text>
+<line class="grid" x1="72" x2="570" y1="190" y2="190"/>
+<text class="tick" x="62" y="194" text-anchor="end">800</text>
+<line class="grid" x1="72" x2="570" y1="143" y2="143"/>
+<text class="tick" x="62" y="147" text-anchor="end">1,000</text>
+<line class="grid" x1="72" x2="570" y1="96" y2="96"/>
+<text class="tick" x="62" y="100" text-anchor="end">1,200</text>
+<line class="grid" x1="72" x2="72" y1="378" y2="383"/>
+<text class="tick" x="72" y="398" text-anchor="middle">1</text>
+<line class="grid" x1="217.16087179016023" x2="217.16087179016023" y1="378" y2="383"/>
+<text class="tick" x="217.16087179016023" y="398" text-anchor="middle">5</text>
+<line class="grid" x1="279.67825641967954" x2="279.67825641967954" y1="378" y2="383"/>
+<text class="tick" x="279.67825641967954" y="398" text-anchor="middle">10</text>
+<line class="grid" x1="424.83912820983977" x2="424.83912820983977" y1="378" y2="383"/>
+<text class="tick" x="424.83912820983977" y="398" text-anchor="middle">50</text>
+<line class="grid" x1="487.35651283935914" x2="487.35651283935914" y1="378" y2="383"/>
+<text class="tick" x="487.35651283935914" y="398" text-anchor="middle">100</text>
+<line class="grid" x1="570" x2="570" y1="378" y2="383"/>
+<text class="tick" x="570" y="398" text-anchor="middle">250</text>
+<text class="axis" x="321" y="422" text-anchor="middle">Concurrent clients (log scale)</text>
+<text class="axis" transform="translate(20 237) rotate(-90)" text-anchor="middle">p99 latency (ms)</text>
+<polyline class="line before" points="72.0,376.2 217.2,374.1 279.7,372.8 424.8,348.2 487.4,294.7 570.0,126.2"/>
+<circle class="dot before" cx="72.0" cy="376.2" r="4"><title>Before: locking transaction, 1 clients: p99 8 ms at 190 req/s</title></circle>
+<circle class="dot before" cx="217.2" cy="374.1" r="4"><title>Before: locking transaction, 5 clients: p99 16 ms at 633 req/s</title></circle>
+<circle class="dot before" cx="279.7" cy="372.8" r="4"><title>Before: locking transaction, 10 clients: p99 22 ms at 660 req/s</title></circle>
+<circle class="dot before" cx="424.8" cy="348.2" r="4"><title>Before: locking transaction, 50 clients: p99 127 ms at 567 req/s</title></circle>
+<circle class="dot before" cx="487.4" cy="294.7" r="4"><title>Before: locking transaction, 100 clients: p99 354 ms at 393 req/s</title></circle>
+<circle class="dot before" cx="570.0" cy="126.2" r="4"><title>Before: locking transaction, 250 clients: p99 1,071 ms at 340 req/s</title></circle>
+<line class="key before" x1="582" x2="594" y1="126.24450000000002" y2="126.24450000000002"/>
+<text class="label" x="600" y="123.24450000000002">Before</text>
+<text class="value" x="600" y="139.24450000000002">1,071 ms</text>
+<polyline class="line after" points="72.0,376.4 217.2,376.2 279.7,375.3 424.8,363.3 487.4,347.8 570.0,289.7"/>
+<circle class="dot after" cx="72.0" cy="376.4" r="4"><title>After: one UPDATE, 1 clients: p99 7 ms at 296 req/s</title></circle>
+<circle class="dot after" cx="217.2" cy="376.2" r="4"><title>After: one UPDATE, 5 clients: p99 8 ms at 1,301 req/s</title></circle>
+<circle class="dot after" cx="279.7" cy="375.3" r="4"><title>After: one UPDATE, 10 clients: p99 11 ms at 1,372 req/s</title></circle>
+<circle class="dot after" cx="424.8" cy="363.3" r="4"><title>After: one UPDATE, 50 clients: p99 63 ms at 1,106 req/s</title></circle>
+<circle class="dot after" cx="487.4" cy="347.8" r="4"><title>After: one UPDATE, 100 clients: p99 129 ms at 1,048 req/s</title></circle>
+<circle class="dot after" cx="570.0" cy="289.7" r="4"><title>After: one UPDATE, 250 clients: p99 376 ms at 895 req/s</title></circle>
+<line class="key after" x1="582" x2="594" y1="289.6635" y2="289.6635"/>
+<text class="label" x="600" y="286.6635">After</text>
+<text class="value" x="600" y="302.6635">376 ms</text>
+<line class="key before" x1="72" x2="90" y1="78" y2="78"/>
+<circle class="dot before" cx="81" cy="78" r="4"/>
+<text class="legend" x="98" y="82">Before: locking transaction</text>
+<line class="key after" x1="325.8" x2="343.8" y1="78" y2="78"/>
+<circle class="dot after" cx="334.8" cy="78" r="4"/>
+<text class="legend" x="351.8" y="82">After: one UPDATE</text>
+</svg>
