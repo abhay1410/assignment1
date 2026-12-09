@@ -702,6 +702,35 @@ About 19,500 requests per run, none failed, and the load generator used about 5%
 
 One thing stands out already. A 5-client trial run did 652 requests a second at a p50 of 7.5 ms. Doubling the clients to 10 did not add throughput at all; it doubled the latency. That is Little's law: requests in flight = throughput × time each one takes, so 10 = 650/s × 15 ms. When throughput stays flat and latency grows in step with the number of clients, requests are waiting in a queue somewhere. The ramp below shows where that limit is and what it costs at higher load.
 
+### Ramp: 1 to 250 clients, 30 seconds each
+
+The required stages are 10, 50, 100 and 250 clients; 1 and 5 are added because the baseline hinted that the limit sits below 10. Fresh database, stages in this order, 5-second warm-up ([`ramp-before.json`](load/results/ramp-before.json)):
+
+| Clients | Requests/s | p50 | p95 | p99 | Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 190 | 5.0 ms | 6.9 ms | 7.5 ms | 0% |
+| 5 | 633 | 7.5 ms | 10.6 ms | 16.4 ms | 0% |
+| 10 | 660 | 14.8 ms | 19.8 ms | 22.2 ms | 0% |
+| 50 | 567 | 86.2 ms | 106.1 ms | 126.7 ms | 0% |
+| 100 | 393 | 251.4 ms | 324.4 ms | 354.4 ms | 0% |
+| 250 | 340 | 735.6 ms | 950.0 ms | 1,071.3 ms | 0% |
+
+**The knee is between 5 and 10 clients, at about 650 requests a second.** From 1 to 5 clients, throughput grows 3.3× while p99 grows 2.2×: more clients means more work done. From 5 to 10, throughput grows 4% while p99 grows 35%. From there on p99 only climbs (×5.7, ×2.8, ×3.0) while throughput does not grow at all.
+
+**Past the knee, throughput falls.** A plain queue would keep throughput flat at its limit and only make each request wait longer. Here 250 clients get half the work done that 10 clients do. Extra clients are not just waiting their turn: they get in each other's way, which points at contention for something shared (a lock, a row, a connection), not at a slow query or a busy CPU. Nothing failed outright; the API stays correct and just gets slow, which at 250 clients means a p99 over one second.
+
+**Checking that order is not the cause.** Bigger stages ran later, so a server that slows down over time would look the same. The same stages in reverse order, on a fresh database ([`ramp-before-reversed.json`](load/results/ramp-before-reversed.json)):
+
+| Clients | Requests/s | p50 | p95 | p99 | Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 250 | 308 | 781.5 ms | 1,052.2 ms | 1,318.7 ms | 0% |
+| 100 | 326 | 309.1 ms | 365.1 ms | 408.9 ms | 0% |
+| 50 | 432 | 116.6 ms | 134.8 ms | 148.1 ms | 0% |
+| 10 | 451 | 21.6 ms | 28.2 ms | 32.3 ms | 0% |
+| 1 | 168 | 5.6 ms | 7.2 ms | 8.3 ms | 0% |
+
+Run first, 250 clients are just as slow, so concurrency itself is what hurts. But this run also shows a second effect: 10 clients after the heavy stages did 451 requests a second, against 660 on a fresh database. The server gets slower the more requests it has served. Both effects are leads for finding the bottleneck, below.
+
 ## Run the tests
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.

@@ -1,0 +1,119 @@
+{
+  "label": "ramp-before-reversed",
+  "target": "local",
+  "at": "2026-12-09T19:22:25.027Z",
+  "keyBurstLimit": 1000000,
+  "durationSeconds": 30,
+  "stages": [
+    {
+      "connections": 250,
+      "seconds": 30.1,
+      "responses": 9289,
+      "requestsPerSecond": 308.1,
+      "latencyMs": {
+        "p50": 781.5,
+        "p95": 1052.2,
+        "p99": 1318.7,
+        "max": 1482.1,
+        "mean": 797.6
+      },
+      "statuses": {
+        "200": 8539,
+        "201": 500,
+        "204": 250
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 4.9
+    },
+    {
+      "connections": 100,
+      "seconds": 30.1,
+      "responses": 9815,
+      "requestsPerSecond": 326.1,
+      "latencyMs": {
+        "p50": 309.1,
+        "p95": 365.1,
+        "p99": 408.9,
+        "max": 441.2,
+        "mean": 304.6
+      },
+      "statuses": {
+        "200": 8915,
+        "201": 500,
+        "204": 400
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 5.4
+    },
+    {
+      "connections": 50,
+      "seconds": 30.1,
+      "responses": 13000,
+      "requestsPerSecond": 432.3,
+      "latencyMs": {
+        "p50": 116.6,
+        "p95": 134.8,
+        "p99": 148.1,
+        "max": 172.9,
+        "mean": 115.4
+      },
+      "statuses": {
+        "200": 11700,
+        "201": 650,
+        "204": 650
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 7.5
+    },
+    {
+      "connections": 10,
+      "seconds": 30,
+      "responses": 13529,
+      "requestsPerSecond": 450.6,
+      "latencyMs": {
+        "p50": 21.6,
+        "p95": 28.2,
+        "p99": 32.3,
+        "max": 49.7,
+        "mean": 22.2
+      },
+      "statuses": {
+        "200": 12179,
+        "201": 679,
+        "204": 671
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 8.1
+    },
+    {
+      "connections": 1,
+      "seconds": 30.1,
+      "responses": 5060,
+      "requestsPerSecond": 168.4,
+      "latencyMs": {
+        "p50": 5.6,
+        "p95": 7.2,
+        "p99": 8.3,
+        "max": 12.3,
+        "mean": 5.9
+      },
+      "statuses": {
+        "200": 4554,
+        "201": 253,
+        "204": 253
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 1.7
+    }
+  ]
+}
