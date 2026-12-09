@@ -656,6 +656,52 @@ The tasks themselves. A task belongs to a user, has jobs and notifications that 
 4. Choose **Connect → Drivers** and copy the `mongodb+srv://…` string. Add the database name before the `?`, for example `…mongodb.net/tracker?retryWrites=true&w=majority`.
 5. In Render, add it as the `MONGODB_URL` secret on the tracker service and redeploy. The log shows `Activity feed: MongoDB` from the API and `Activity relay: copying outbox events to MongoDB` from the worker, and the indexes are created on that first start.
 
+## Load testing
+
+How the public API behaves under load, measured rather than guessed. The load test lives in [`load/api-load.ts`](load/api-load.ts) and every run's numbers are saved in [`load/results/`](load/results/).
+
+**Tool: autocannon**, not k6. It installs with `npm` as a dev dependency (k6 is a separate binary to install), the script is TypeScript like the rest of the repo, and a script can react to responses, so a client can create a task and then update and delete that same one. It runs in one Node process on the same machine as the server, so the script records its own CPU use to show the load generator is not the bottleneck, and it records every response time itself, because autocannon reports p97.5 rather than p95.
+
+**What a client does.** Setup acts like a developer: it signs up a throwaway account, signs in, mints a key with `POST /api/keys`, and creates 20 tasks. Then each client loops through 20 requests: 17 `GET /api/v1/tasks` (85% reads), then creates a task, updates it, and deletes it (15% writes). Deleting what it made keeps the account the same size for the whole run, so a later stage is not slower just because the list grew.
+
+**The rate limiter.** At 10 requests per burst and 1 a second per key, the Day 11 limit would turn any load test into a count of 429s. For local runs, two environment variables raise it: `API_KEY_RATE_LIMIT` and `API_ADDRESS_RATE_LIMIT`, each `"burst,perSecond"`. They raise the numbers but keep the check, so every request still runs the limiter's transaction and locks the key's row, and its cost is part of what is measured. They are never set on Render, where the published limits apply; the run against Render counts its 429s as part of the result instead.
+
+**Run it.** PostgreSQL and MongoDB in Docker, as in [Run the tests](#run-the-tests), and an empty database for the run:
+
+```powershell
+docker exec tracker-pgvector psql -U postgres -c "DROP DATABASE IF EXISTS tracker_load" -c "CREATE DATABASE tracker_load"
+$env:DATABASE_URL = 'postgres://postgres:localtest@127.0.0.1:55432/tracker_load'
+$env:MONGODB_URL = 'mongodb://127.0.0.1:27017/tracker_load'
+$env:API_KEY_RATE_LIMIT = '1000000,1000000'
+$env:API_ADDRESS_RATE_LIMIT = '1000000,1000000'
+$env:PORT = '8130'
+npm start
+```
+
+Then, in a second terminal:
+
+```powershell
+npm run load -- --connections 10 --duration 30 --label baseline
+```
+
+`--connections` takes a list (`10,50,100,250`): each value is one stage of `--duration` seconds, after a 5-second warm-up that is not recorded.
+
+**The machine.** Everything runs on one laptop: an Intel Core i7-14700HX (28 threads), Node.js 24, PostgreSQL 17 (pgvector) and MongoDB 8 in Docker Desktop. The load generator, the API and the databases share it. The worker is not running, so the numbers are the API's alone.
+
+### Baseline: 10 clients, 30 seconds
+
+Three back-to-back runs, to show how much the numbers move between runs ([`baseline.json`](load/results/baseline.json)):
+
+| Run | Requests/s | p50 | p95 | p99 | Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 652 | 15.0 ms | 20.1 ms | 22.7 ms | 0% |
+| 2 | 650 | 15.0 ms | 20.2 ms | 22.6 ms | 0% |
+| 3 | 629 | 15.4 ms | 21.0 ms | 24.3 ms | 0% |
+
+About 19,500 requests per run, none failed, and the load generator used about 5% of one CPU core. Runs vary by about 3%, so smaller differences later mean nothing.
+
+One thing stands out already. A 5-client trial run did 652 requests a second at a p50 of 7.5 ms. Doubling the clients to 10 did not add throughput at all; it doubled the latency. That is Little's law: requests in flight = throughput × time each one takes, so 10 = 650/s × 15 ms. When throughput stays flat and latency grows in step with the number of clients, requests are waiting in a queue somewhere. The ramp below shows where that limit is and what it costs at higher load.
+
 ## Run the tests
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.

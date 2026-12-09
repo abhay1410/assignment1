@@ -193,4 +193,4 @@ await writeFile(file, JSON.stringify({
   durationSeconds,
   stages: results,
 }, null, 2) + "\n");
-console.log(`\nSaved ${decodeURIComponent(file.pathname)}`);
+console.log(`\nSaved ${fileURLToPath(file)}`);
