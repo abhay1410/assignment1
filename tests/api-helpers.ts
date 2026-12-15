@@ -18,10 +18,10 @@ export function testClock(start = Date.parse("2030-01-01T09:00:00.000Z")) {
  * a second server on the same database, like a restart; the caller closes that database.
  */
 export async function startApiServer(
-  t: TestContext, now = testClock().now, existing?: DatabaseSync, { trustProxyHops = 0, log }: { trustProxyHops?: number; log?: Logger } = {},
+  t: TestContext, now = testClock().now, existing?: DatabaseSync, { trustProxyHops = 0, log, adminToken }: { trustProxyHops?: number; log?: Logger; adminToken?: string } = {},
 ) {
   const sqlite = existing ?? openTaskDatabase(":memory:");
-  const server = createTaskServer(useSqliteDatabase(sqlite), undefined, false, { now, trustProxyHops, log });
+  const server = createTaskServer(useSqliteDatabase(sqlite), undefined, false, { now, trustProxyHops, log, adminToken });
   t.after(async () => {
     server.closeTaskSockets();
     await new Promise((resolve) => server.close(resolve));

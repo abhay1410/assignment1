@@ -19,6 +19,8 @@ const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_
   // Only for load tests on your own machine ("Load testing" in the README): raise, never remove.
   keyRateLimit: rateLimitPolicyFromEnv(process.env.API_KEY_RATE_LIMIT, rateLimitPolicy),
   addressRateLimit: rateLimitPolicyFromEnv(process.env.API_ADDRESS_RATE_LIMIT, addressRateLimitPolicy),
+  // GET /admin/errors needs this as a bearer token; without it the endpoint does not exist.
+  adminToken: process.env.ADMIN_TOKEN || undefined,
 });
 
 // Load test diagnostics ("Load testing" in the README): once a second, how busy the process and

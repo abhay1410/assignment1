@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
 import { logger as rootLogger, requestContext, requestIdFrom, type Logger } from "./log.ts";
+import { errorRecorder, listErrors } from "./error-log.ts";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import { addressRateLimitPolicy, chargeAddress, chargeApiKey, clientAddress, rateLimitPolicy, type RateLimitPolicy } from "./rate-limit.ts";
 import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
@@ -312,7 +313,7 @@ export function createTaskServer(
   secureCookies = false,
   {
     cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now, trustProxyHops = 0,
-    keyRateLimit = rateLimitPolicy, addressRateLimit = addressRateLimitPolicy, log = rootLogger,
+    keyRateLimit = rateLimitPolicy, addressRateLimit = addressRateLimitPolicy, log: baseLog = rootLogger, adminToken,
   }: {
     cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder; activity?: ActivityStore;
     /** The clock for API keys (expiry, rate limits). Tests pass their own. */
@@ -323,8 +324,13 @@ export function createTaskServer(
     keyRateLimit?: RateLimitPolicy; addressRateLimit?: RateLimitPolicy;
     /** Where logs go. Tests pass one that collects the lines. */
     log?: Logger;
+    /** The bearer token for GET /admin/errors. Unset: the endpoint answers 404, as if it did not exist. */
+    adminToken?: string;
   } = {},
 ) {
+  // This app's errors also go to its database's error_events table (error-log.ts).
+  const log = baseLog.child({}, { ownSinks: true });
+  const detachErrorLog = log.addErrorSink(errorRecorder(database, log));
   const accounts = createAccountStore(database);
   const apiKeys = createApiKeyStore(database, now, keyRateLimit);
   const loginRetryAfter = createLoginRateLimiter();
@@ -446,6 +452,50 @@ export function createTaskServer(
       { forwarded_for_entries: entries });
   }
 
+  // ---- GET /admin/errors: the error table, for the person running the app ----
+  // One shared token from the environment (ADMIN_TOKEN), compared in constant time. There are no
+  // admin accounts in this app; a token is the smallest thing that keeps the stacks private.
+  const adminTokenHash = adminToken ? createHash("sha256").update(adminToken).digest() : undefined;
+
+  async function sendErrorLog(request: IncomingMessage, response: ServerResponse, target: string) {
+    response.setHeader("Cache-Control", "no-store");
+    if (!adminTokenHash) {
+      sendJson(response, 404, { error: "Route not found" });
+      return;
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      sendMethodNotAllowed(response, "GET, HEAD");
+      return;
+    }
+    const bearer = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
+    if (!timingSafeEqual(createHash("sha256").update(bearer).digest(), adminTokenHash)) {
+      response.setHeader("WWW-Authenticate", 'Bearer realm="tracker-admin"');
+      sendJson(response, 401, { error: "Send the admin token: Authorization: Bearer <ADMIN_TOKEN>." });
+      return;
+    }
+    const query = new URLSearchParams(target.split("?")[1] ?? "");
+    const nowMs = now();
+    const time = (name: string, fallback: number) => {
+      const raw = query.get(name);
+      if (raw === null) return new Date(fallback).toISOString();
+      const parsed = Date.parse(raw);
+      return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
+    };
+    // Default: the last 24 hours. "It broke yesterday" is ?since=<yesterday morning>.
+    const since = time("since", nowMs - 86_400_000);
+    const until = time("until", nowMs + 60_000);
+    const limit = readPageNumber(query.get("limit"), 50, 1);
+    const rawUser = query.get("user_id");
+    const userId = rawUser === null ? undefined : readPageNumber(rawUser, 0, 1);
+    const requestId = query.get("request_id") ?? undefined;
+    if (!since || !until || limit === null || limit > 200 || userId === null) {
+      sendJson(response, 422, { error: "since and until must be dates, limit 1 to 200, user_id a positive integer." });
+      return;
+    }
+    const errors = await listErrors(database, { since, until, requestId, userId, limit });
+    sendJson(response, 200, { since, until, count: errors.length, errors });
+  }
+
   function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined) {
     const task = row && formatTask(row);
     if (task) recordTaskChanges(userId, "updated", [task]);
@@ -489,6 +539,10 @@ export function createTaskServer(
           return;
         }
         sendJson(response, 200, { ok: true });
+        return;
+      }
+      if (path === "/admin/errors") {
+        await sendErrorLog(request, response, target);
         return;
       }
       if (path === "/auth/signup" || path === "/auth/login") {
@@ -1010,6 +1064,7 @@ export function createTaskServer(
     }
   }
 
+  server.once("close", detachErrorLog);
   const taskSockets = attachTaskSockets(server, sessions.socketSession, secureCookies, heartbeatMs);
   return Object.assign(server, { closeTaskSockets: taskSockets.closeTaskSockets });
 }

@@ -14,7 +14,20 @@ export type LogFields = Record<string, unknown>;
 export type LogLevel = "debug" | "info" | "warn" | "error";
 export type Logger = {
   [level in LogLevel]: (message: string, fields?: unknown) => void;
-} & { child(fields: LogFields): Logger };
+} & {
+  /**
+   * A logger that adds `fields` to every line. It shares this logger's error sinks, unless
+   * `ownSinks`: then sinks added to the child are its own (one app's error table, in tests that
+   * run several apps in one process), while the parent's sinks still get its errors too.
+   */
+  child(fields: LogFields, options?: { ownSinks?: boolean }): Logger;
+  /**
+   * Also hand every `error` line that has an `error` field (already redacted) to `sink`, whatever
+   * the level setting: the error table (error-log.ts) uses this. Returns a function that detaches it.
+   */
+  addErrorSink(sink: ErrorSink): () => void;
+};
+export type ErrorSink = (line: LogFields) => void;
 
 /** What is known about the request being handled, filled in as the app finds it out. */
 export type RequestContext = { requestId: string; userId?: number; keyId?: number };
@@ -66,11 +79,12 @@ function defaultLevel(): LogLevel | "silent" {
 
 export function createLogger(
   base: LogFields = {},
-  { write = (line: string) => process.stdout.write(line + "\n"), level = defaultLevel() }:
-    { write?: (line: string) => void; level?: LogLevel | "silent" } = {},
+  { write = (line: string) => process.stdout.write(line + "\n"), level = defaultLevel(), sinks = new Set<ErrorSink>() }:
+    { write?: (line: string) => void; level?: LogLevel | "silent"; sinks?: Set<ErrorSink> } = {},
 ): Logger {
   function log(lineLevel: LogLevel, message: string, fields?: unknown) {
-    if (levels[lineLevel] < levels[level]) return;
+    const captured = lineLevel === "error" && sinks.size > 0;
+    if (levels[lineLevel] < levels[level] && !captured) return;
     const context = requestContext.getStore();
     // `log.error("text", error)` works like console.error: a non-object second argument is kept too.
     const extra = fields instanceof Error ? { error: fields }
@@ -92,14 +106,29 @@ export function createLogger(
     } catch {
       text = JSON.stringify({ level: lineLevel, time: line.time, message: scrubText(message), log_error: "fields could not be serialised" });
     }
-    write(text);
+    if (levels[lineLevel] >= levels[level]) write(text);
+    if (captured && "error" in extra) {
+      const safe = JSON.parse(text) as LogFields;
+      for (const sink of sinks) {
+        try {
+          sink(safe);
+        } catch {
+          // A sink must never break logging, or the request that is logging.
+        }
+      }
+    }
   }
   return {
     debug: (message, fields) => log("debug", message, fields),
     info: (message, fields) => log("info", message, fields),
     warn: (message, fields) => log("warn", message, fields),
     error: (message, fields) => log("error", message, fields),
-    child: (fields) => createLogger({ ...base, ...fields }, { write, level }),
+    child: (fields, { ownSinks = false } = {}) =>
+      createLogger({ ...base, ...fields }, { write, level, sinks: ownSinks ? new Set(sinks) : sinks }),
+    addErrorSink(sink) {
+      sinks.add(sink);
+      return () => sinks.delete(sink);
+    },
   };
 }
 

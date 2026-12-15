@@ -45,6 +45,8 @@ The image uses Node.js 24 on Debian slim and runs as the unprivileged `node` use
 | `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
 | `MONGODB_URL` | MongoDB connection URL for the activity feed. Set it privately in Render; never commit it. The API and the worker both read it: the API queues events in the outbox, the worker copies them. Without it the feed is off. |
 | `TRUST_PROXY_HOPS` | How many proxies in front of the app add to `X-Forwarded-For`, so the login limit and the API's per-address rate limit see real addresses (Render: `3`). `0` (the default) ignores the header. See [For developers](#for-developers). |
+| `ADMIN_TOKEN` | The bearer token for `GET /admin/errors`, the stored error log. Unset: that endpoint does not exist. On Render the Blueprint generates it. See [Errors](#errors-a-clean-500-and-a-table-that-remembers). |
+| `LOG_LEVEL` | The lowest log level written: `debug`, `info` (default), `warn`, `error` or `silent`. See [Logs](#logs-one-json-object-per-line). |
 | `MODEL_CACHE_DIR` | Folder for the downloaded search model. Defaults to `~/.cache/task-tracker-models`, outside the repository. |
 
 `GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
@@ -850,6 +852,32 @@ Every response has an `X-Request-Id` header. If the request brought its own (for
 ```
 
 So a person who hits an error can hand over one string, and that string finds their exact request, and every line it caused, in the logs. (`/api/v1` responses also keep Day 11's `Request-Id` header, with the same value.)
+
+### Errors: a clean 500, and a table that remembers
+
+When a route throws something nobody handled, the caller gets a plain answer with no stack and no database text:
+
+```json
+{"error":{"type":"api_error","message":"Could not handle request"},"request_id":"boom-1"}
+```
+
+and the log gets the whole story under the same id: the error's name, message and stack, the route, the user and key.
+
+Logs alone do not answer "it broke yesterday", though. On Render's free plan the log view is a live stream with a short history, and finding one user's failure in it means scrolling. So errors are also kept in the database, in an `error_events` table ([`error-log.ts`](error-log.ts)):
+
+- **What goes in:** every line logged at `error` that carries an error. That covers an unhandled route error, a dependency that is down (the activity feed, search), a reminder or embedding job that died, and a worker loop that failed. The hook is in the logger, so a new `log.error("…", { error })` anywhere is stored without anyone remembering to. Rows come from lines the logger has already redacted, so the table holds nothing the logs would not.
+- **What a row has:** time, process, message, `request_id`, `user_id`, `key_id`, method, route, the error's name, message and stack, and any other fields of the line (`job_id`, `attempts`, …) as JSON.
+- **It cannot make an outage worse.** The insert runs after the request, never blocks it, and its own failure is only logged as a warning (warnings are not stored, so it cannot loop). At most 30 rows a minute per process are stored; past that, errors are only logged, and one row says how many were skipped. Without the cap, a bug that fails every request would add one database write per request to a database that may be the thing in trouble.
+- **It forgets.** The worker deletes rows older than 30 days, once an hour.
+
+**Looking:** `GET /admin/errors`, newest first, with `since`, `until`, `request_id`, `user_id` and `limit` (1 to 200, default 50). It needs `Authorization: Bearer <ADMIN_TOKEN>`. There are no admin accounts in this app, and one shared secret, compared in constant time, is the smallest thing that keeps stacks private. Without `ADMIN_TOKEN` the endpoint answers 404, as if it did not exist. On Render, the Blueprint has Render generate the token; it is on the service's **Environment** tab.
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:ADMIN_TOKEN" }
+Invoke-RestMethod "https://abhay1410-task-tracker.onrender.com/admin/errors?since=2026-12-14T00:00:00Z&user_id=2" -Headers $headers
+```
+
+**When to stop hand-rolling this and use Sentry** (or a similar service): about now, for anything with real users. This table does the minimum. Sentry would group the same bug into one issue with a count instead of 400 rows, show which release introduced it, alert on a new kind of error, capture browser errors (this captures none from the page), and keep the data off the database it is reporting on. The free tier covers a project this size. What this table has going for it is that it is small enough to read in full and has no third party seeing stacks and user ids. I would switch on the first of: a second person on call, a second service, or browser errors I could not explain.
 
 ## Run the tests
 

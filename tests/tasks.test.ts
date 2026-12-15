@@ -9,7 +9,6 @@ import { test, type TestContext } from "node:test";
 import { compare } from "bcryptjs";
 import { createLoginRateLimiter } from "../accounts.ts";
 import { createTaskServer } from "../app.ts";
-import { logger } from "../log.ts";
 import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
 import { createReminderQueue } from "../reminder-queue.ts";
 import type { TaskParser } from "../smart-add.ts";
@@ -494,12 +493,17 @@ test("Smart Add returns timed suggestions and saves multiple tasks together", as
     BEFORE INSERT ON tasks WHEN NEW.title = 'Call the plumber'
     BEGIN SELECT RAISE(ABORT, 'Simulated write failure'); END
   `);
-  const logError = t.mock.method(logger, "error", () => {});
   const body = { smartAddToken };
   const failed = await send(tasksUrl, "POST", body);
   assert.equal(failed.status, 500);
-  // One line with the stack, plus the request's own line with status 500.
-  assert.equal(logError.mock.calls.filter((call) => call.arguments[0] === "Unhandled error in a route").length, 1);
+  // The error was stored once, with its stack, under the id the 500 answer gave.
+  const { request_id: requestId } = await failed.json();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const stored = database.prepare("SELECT route, error_message, stack FROM error_events WHERE request_id = ?").all(requestId);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].route, "/tasks");
+  assert.match(String(stored[0].error_message), /Simulated write failure/);
+  assert.match(String(stored[0].stack), /at /);
   assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total, 0);
   database.exec("DROP TRIGGER fail_second_task");
 

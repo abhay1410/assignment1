@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { activityOutboxSchema } from "./activity-outbox.ts";
 import { apiKeySchema } from "./api-keys.ts";
+import { errorLogSchema } from "./error-log.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase } from "./database.ts";
 import { postgresEmbeddingBackfill, postgresEmbeddingSchema } from "./embedding-schema.ts";
 import { embeddingDimensions } from "./embeddings.ts";
@@ -45,6 +46,7 @@ const schema = [
   ...reminderDeliverySchema,
   ...activityOutboxSchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
   ...apiKeySchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
+  ...errorLogSchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
   ...postgresReminderTriggers,
   ...postgresEmbeddingSchema,
 ];
