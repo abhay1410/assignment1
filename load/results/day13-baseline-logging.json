@@ -1,0 +1,33 @@
+{
+  "label": "day13-baseline-logging",
+  "target": "local",
+  "at": "2026-12-15T13:01:00.207Z",
+  "keyBurstLimit": 1000000,
+  "firstRequestMs": 7,
+  "overallRate": null,
+  "durationSeconds": 30,
+  "stages": [
+    {
+      "connections": 10,
+      "seconds": 30,
+      "responses": 42319,
+      "requestsPerSecond": 1409.9,
+      "latencyMs": {
+        "p50": 6.6,
+        "p95": 9.9,
+        "p99": 11.3,
+        "max": 51.8,
+        "mean": 7.1
+      },
+      "statuses": {
+        "200": 38089,
+        "201": 2116,
+        "204": 2114
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 11.8
+    }
+  ]
+}

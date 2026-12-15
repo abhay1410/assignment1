@@ -1,0 +1,137 @@
+# HELP http_requests_total Requests answered, by method, route and status class.
+# TYPE http_requests_total counter
+http_requests_total{method="DELETE",route="/api/v1/tasks/:id",status="2xx"} 2465
+http_requests_total{method="GET",route="/api/v1/tasks",status="2xx"} 42092
+http_requests_total{method="GET",route="/healthz",status="2xx"} 1
+http_requests_total{method="PATCH",route="/api/v1/tasks/:id",status="2xx"} 2476
+http_requests_total{method="POST",route="/api/keys",status="2xx"} 1
+http_requests_total{method="POST",route="/api/v1/tasks",status="2xx"} 2497
+http_requests_total{method="POST",route="/auth/login",status="2xx"} 1
+http_requests_total{method="POST",route="/auth/signup",status="2xx"} 1
+# HELP http_request_duration_seconds How long requests took, by route.
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{route="/api/keys",le="0.005"} 1
+http_request_duration_seconds_bucket{route="/api/keys",le="0.01"} 1
+http_request_duration_seconds_bucket{route="/api/keys",le="0.025"} 1
+http_request_duration_seconds_bucket{route="/api/keys",le="0.05"} 1
+http_request_duration_seconds_bucket{route="/api/keys",le="0.1"} 1
+http_request_duration_seconds_bucket{route="/api/keys",le="0.25"} 1
+http_request_duration_seconds_bucket{route="/api/keys",le="0.5"} 1
+http_request_duration_seconds_bucket{route="/api/keys",le="1"} 1
+http_request_duration_seconds_bucket{route="/api/keys",le="+Inf"} 1
+http_request_duration_seconds_sum{route="/api/keys"} 0.003601
+http_request_duration_seconds_count{route="/api/keys"} 1
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="0.005"} 307
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="0.01"} 43702
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="0.025"} 44579
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="0.05"} 44586
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="0.1"} 44589
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="0.25"} 44589
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="0.5"} 44589
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="1"} 44589
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="+Inf"} 44589
+http_request_duration_seconds_sum{route="/api/v1/tasks"} 297.335338
+http_request_duration_seconds_count{route="/api/v1/tasks"} 44589
+http_request_duration_seconds_bucket{route="/api/v1/tasks/:id",le="0.005"} 0
+http_request_duration_seconds_bucket{route="/api/v1/tasks/:id",le="0.01"} 3987
+http_request_duration_seconds_bucket{route="/api/v1/tasks/:id",le="0.025"} 4941
+http_request_duration_seconds_bucket{route="/api/v1/tasks/:id",le="0.05"} 4941
+http_request_duration_seconds_bucket{route="/api/v1/tasks/:id",le="0.1"} 4941
+http_request_duration_seconds_bucket{route="/api/v1/tasks/:id",le="0.25"} 4941
+http_request_duration_seconds_bucket{route="/api/v1/tasks/:id",le="0.5"} 4941
+http_request_duration_seconds_bucket{route="/api/v1/tasks/:id",le="1"} 4941
+http_request_duration_seconds_bucket{route="/api/v1/tasks/:id",le="+Inf"} 4941
+http_request_duration_seconds_sum{route="/api/v1/tasks/:id"} 45.762147
+http_request_duration_seconds_count{route="/api/v1/tasks/:id"} 4941
+http_request_duration_seconds_bucket{route="/auth/login",le="0.005"} 0
+http_request_duration_seconds_bucket{route="/auth/login",le="0.01"} 0
+http_request_duration_seconds_bucket{route="/auth/login",le="0.025"} 0
+http_request_duration_seconds_bucket{route="/auth/login",le="0.05"} 0
+http_request_duration_seconds_bucket{route="/auth/login",le="0.1"} 0
+http_request_duration_seconds_bucket{route="/auth/login",le="0.25"} 1
+http_request_duration_seconds_bucket{route="/auth/login",le="0.5"} 1
+http_request_duration_seconds_bucket{route="/auth/login",le="1"} 1
+http_request_duration_seconds_bucket{route="/auth/login",le="+Inf"} 1
+http_request_duration_seconds_sum{route="/auth/login"} 0.200909
+http_request_duration_seconds_count{route="/auth/login"} 1
+http_request_duration_seconds_bucket{route="/auth/signup",le="0.005"} 0
+http_request_duration_seconds_bucket{route="/auth/signup",le="0.01"} 0
+http_request_duration_seconds_bucket{route="/auth/signup",le="0.025"} 0
+http_request_duration_seconds_bucket{route="/auth/signup",le="0.05"} 0
+http_request_duration_seconds_bucket{route="/auth/signup",le="0.1"} 0
+http_request_duration_seconds_bucket{route="/auth/signup",le="0.25"} 1
+http_request_duration_seconds_bucket{route="/auth/signup",le="0.5"} 1
+http_request_duration_seconds_bucket{route="/auth/signup",le="1"} 1
+http_request_duration_seconds_bucket{route="/auth/signup",le="+Inf"} 1
+http_request_duration_seconds_sum{route="/auth/signup"} 0.201718
+http_request_duration_seconds_count{route="/auth/signup"} 1
+http_request_duration_seconds_bucket{route="/healthz",le="0.005"} 1
+http_request_duration_seconds_bucket{route="/healthz",le="0.01"} 1
+http_request_duration_seconds_bucket{route="/healthz",le="0.025"} 1
+http_request_duration_seconds_bucket{route="/healthz",le="0.05"} 1
+http_request_duration_seconds_bucket{route="/healthz",le="0.1"} 1
+http_request_duration_seconds_bucket{route="/healthz",le="0.25"} 1
+http_request_duration_seconds_bucket{route="/healthz",le="0.5"} 1
+http_request_duration_seconds_bucket{route="/healthz",le="1"} 1
+http_request_duration_seconds_bucket{route="/healthz",le="+Inf"} 1
+http_request_duration_seconds_sum{route="/healthz"} 0.002126
+http_request_duration_seconds_count{route="/healthz"} 1
+# HELP tracker_task_list_cache_total Task list reads, answered from the cache (hit) or the database (miss).
+# TYPE tracker_task_list_cache_total counter
+tracker_task_list_cache_total{result="hit"} 39581
+tracker_task_list_cache_total{result="miss"} 2511
+# HELP process_uptime_seconds Seconds since this process started.
+# TYPE process_uptime_seconds gauge
+process_uptime_seconds 39
+# HELP process_resident_memory_bytes Memory the process holds.
+# TYPE process_resident_memory_bytes gauge
+process_resident_memory_bytes 155914240
+# HELP tracker_db_pool_connections PostgreSQL pool: connections open and idle, and queries waiting for one.
+# TYPE tracker_db_pool_connections gauge
+tracker_db_pool_connections{state="max"} 5
+tracker_db_pool_connections{state="open"} 5
+tracker_db_pool_connections{state="idle"} 5
+tracker_db_pool_connections{state="waiting"} 0
+# HELP tracker_jobs Background jobs by type and status. Queue depth is pending + running + failed.
+# TYPE tracker_jobs gauge
+tracker_jobs{type="embed_task",status="pending"} 32
+# HELP tracker_jobs_dead Jobs that used up their attempts and will not run again.
+# TYPE tracker_jobs_dead gauge
+tracker_jobs_dead 0
+# HELP tracker_jobs_oldest_due_seconds How long the oldest job that is due has been waiting, by type. 0: nothing is late.
+# TYPE tracker_jobs_oldest_due_seconds gauge
+tracker_jobs_oldest_due_seconds{type="task_reminder"} 0
+tracker_jobs_oldest_due_seconds{type="embed_task"} 38
+# HELP tracker_activity_outbox Activity events in the outbox by status. Backlog is pending + running + failed.
+# TYPE tracker_activity_outbox gauge
+tracker_activity_outbox{status="pending"} 7438
+# HELP tracker_activity_outbox_oldest_due_seconds How long the oldest due outbox event has waited to be copied to MongoDB.
+# TYPE tracker_activity_outbox_oldest_due_seconds gauge
+tracker_activity_outbox_oldest_due_seconds 38
+# HELP tracker_search_tasks_not_embedded Tasks without a vector yet: search leaves them out.
+# TYPE tracker_search_tasks_not_embedded gauge
+tracker_search_tasks_not_embedded 32
+# HELP tracker_search_index_failed Tasks without a vector and no embedding job still trying: search will never find them.
+# TYPE tracker_search_index_failed gauge
+tracker_search_index_failed 0
+# HELP tracker_users Accounts.
+# TYPE tracker_users gauge
+tracker_users 1
+# HELP tracker_tasks Tasks.
+# TYPE tracker_tasks gauge
+tracker_tasks 32
+# HELP tracker_tasks_with_reminder Tasks with a reminder time.
+# TYPE tracker_tasks_with_reminder gauge
+tracker_tasks_with_reminder 0
+# HELP tracker_reminders_delivered Reminders the worker has delivered.
+# TYPE tracker_reminders_delivered gauge
+tracker_reminders_delivered 0
+# HELP tracker_error_events_24h Errors stored in error_events in the last 24 hours (GET /admin/errors).
+# TYPE tracker_error_events_24h gauge
+tracker_error_events_24h 0
+# HELP tracker_activity_events Activity events in MongoDB (an estimate from collection metadata). Absent when MongoDB did not answer.
+# TYPE tracker_activity_events gauge
+tracker_activity_events 0
+# HELP tracker_database_up 1 if the database answered the queries above.
+# TYPE tracker_database_up gauge
+tracker_database_up 1

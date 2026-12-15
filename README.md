@@ -978,6 +978,78 @@ Seen on this machine with both databases in Docker, pausing each one in turn:
 
 **Nothing is cached, and no error text is shown.** An orchestrator calls these every few seconds, and a cached "ready" is exactly the wrong answer while the database is down. The answer says which check failed and why (`timeout`, `error`, `behind`), never the error's message, which can carry host names.
 
+### What the metrics showed under load
+
+The Day 12 baseline again (10 clients, 30 seconds, local, PostgreSQL and MongoDB in Docker), now with request logging on, then one read of `/metrics` ([`day13-metrics.txt`](load/results/day13-metrics.txt), [`day13-baseline-logging.json`](load/results/day13-baseline-logging.json)):
+
+- **Logging costs nothing measurable here:** 1,410 requests a second with p99 11.3 ms, against 1,372 and 11.3 ms on Day 12 without it. 49,542 log lines, every one valid JSON, and none containing the run's password, API key or session cookie (checked with `grep`).
+- **The server's own histogram** for `GET /api/v1/tasks`: 44,589 requests, 44,579 of them (99.98%) within 25 ms, all within 50 ms. The load generator measured a higher p99 (11.3 ms on its side covers the trip through the network stack and its own queueing); the server's buckets only see time inside the app.
+- **Cache hit rate:** 39,581 hits and 2,511 misses, 94%.
+- **The worker was not running**, and `/metrics` showed it: 7,438 activity events waiting in the outbox, the oldest for 38 seconds, and 32 embedding jobs waiting. At this load, a dead worker grows the outbox by about 200 events a second, while `/healthz` and every API request stay perfectly happy. That is the case the third alert below exists for.
+
+### Alerting: what would wake someone up
+
+Nothing scrapes `/metrics` in production yet, so this is the plan, written so it could be typed into Prometheus or Grafana Cloud as is. (One catch on Render's free plan: a scraper every 15 seconds would keep the service from ever going to sleep. One always-on free instance fits in the free hours, but it is a choice to make knowingly.)
+
+**Three signals that page a human,** because each means users are being failed right now and only a person can fix it:
+
+| # | Signal | Threshold | Why this number |
+| --- | --- | --- | --- |
+| 1 | **The API is failing:** share of 5xx answers, `sum(rate(http_requests_total{status="5xx"}[5m])) / sum(rate(http_requests_total[5m]))` | above 5% for 5 minutes, and at least 20 requests in that time | 5% is 10 times the SLO's error budget rate (below): the month's budget gone in 3 days. The minimum count stops one failed request out of three at 3 a.m. from paging. For scale: the load run above had 0 errors in 52,000 requests. |
+| 2 | **The service cannot serve:** an outside check of `GET /readyz` (or `tracker_database_up == 0`) | `not_ready` or no answer for 3 checks in a row, 1 minute apart | This is the task database being down, or the whole service being down, which no metric from inside can report. It has to be checked from outside, because a dead process exports nothing. Three in a row skips a Neon free database waking up (a few seconds). |
+| 3 | **Reminders are not going out:** `tracker_jobs_oldest_due_seconds{type="task_reminder"}` | above 600 (10 minutes) for 5 minutes | The worker polls every second, so a healthy value is 0, and it was 0 in every run here. A reminder is a promise with a time on it. The load run showed a stopped worker is invisible to every other signal: the API stays fast and `/healthz` stays 200, while the outbox grew by about 200 events a second. 10 minutes is late enough to skip a deploy or a restart, early enough that "remind me at 9" has not become "reminded at 10". |
+
+**Deliberately not paged on** (a ticket or the morning dashboard instead):
+
+- **4xx and 429s.** A 401 is a client with a bad key; a 429 is the rate limiter doing its job. In Day 12's run against Render, 70% of requests were 429s, exactly as designed. Paging on them would page on other people's bugs.
+- **Any single error, or `tracker_error_events_24h` above 0.** The error table is for the morning, not for 3 a.m. Alert 1 catches the case where errors add up to an outage.
+- **Dead jobs and `tracker_search_index_failed`.** Each is one task or reminder that needs a look, so a daily ticket. A rising count is a bug, not an emergency.
+- **MongoDB down / `/readyz` degraded.** Only the activity feed is affected, and the outbox keeps waiting events for up to 30 days, so nothing is lost unless it stays down that long. Ticket during working hours. (If it stays down for days, the outbox's age, `tracker_activity_outbox_oldest_due_seconds`, says so.)
+- **p99 latency, CPU and memory on their own.** A cold start on the free plan takes tens of seconds and is expected; a slow p99 that users feel shows up in the SLO's burn rate, and paging on CPU pages on a cause instead of a symptom.
+- **Cache hit rate.** At 94%, a drop costs database load, not correctness. A dashboard number.
+
+### SLO: one target, with an error budget
+
+**SLO:** in any 30 days, **99.5% of requests to `/api/v1/*` succeed** (any status but 5xx; a 429 counts as success, since the limiter answered as designed) **and 99% are answered within 500 ms**, as the server measures them (`http_request_duration_seconds`, bucket `le="0.5"`).
+
+- **Why 500 ms and not 300 ms.** The warm run against Render in Day 12 had a p99 of 301 ms, measured from a laptop across the internet. A 300 ms target would be failing on day one for reasons (the trip to Render and on to Neon) that no code change fixes. A target that is always red teaches people to ignore it. The server-side times will be lower than that client-side p99, so 500 ms leaves room for a slow query without calling the internet an outage.
+- **The error budget** is what is left: 0.5% of requests may fail. As time, it is 3.6 hours of total outage a month; as requests, at 10,000 API requests a day, it is 1,500 failed requests a month.
+- **Burn rate alerts** instead of "the SLO is broken": page when the last hour used 2% of the month's budget (14 times the steady rate, alert 1 above is roughly this), and open a ticket when the last 6 hours used 5%.
+- **When the budget is spent:** feature work stops and the next changes are about reliability (the cause of the failures, a test that would have caught it, a safer deploy), until the 30-day window has room again. That is the point of a budget: it turns "should we slow down?" from an argument into a number, and it also says when it is fine to take risks: while there is budget left.
+- **What it does not see:** a cold start. While Render boots the instance, the request waits at Render's proxy, before this process exists to time it. Only a check from outside (alert 2's probe, timing its own requests) would count those.
+
+### Finding one user's failure in the logs
+
+"Show me every 500 for user 2 in the last hour", answered from a real run: one request was made to fail with a temporary database trigger, then found three ways.
+
+From a log file (locally, `npm start > server.log`), in PowerShell:
+
+```powershell
+$since = (Get-Date).ToUniversalTime().AddHours(-1)
+Get-Content server.log | ConvertFrom-Json |
+  Where-Object { $_.message -eq 'request' -and $_.status -ge 500 -and $_.user_id -eq 2 -and [datetime]$_.time -ge $since } |
+  Select-Object time, request_id, method, route, status, duration_ms
+```
+
+```
+time                request_id                           method route  status duration_ms
+15-12-2026 13:01:14 acfde25c-1bb2-4510-99d1-36ac032f806a POST   /tasks    500        4.80
+```
+
+Then everything that request wrote, by its id:
+
+```powershell
+Get-Content server.log | ConvertFrom-Json | Where-Object { $_.request_id -eq 'acfde25c-1bb2-4510-99d1-36ac032f806a' }
+```
+
+which gives the request line and the `Unhandled error in a route` line with the stack (`simulated bug for title boom`). With `jq` the first query is `jq -c 'select(.message=="request" and .status>=500 and .user_id==2)' server.log`. On Render, the log search takes the same fields as text: `"user_id":2` and `"status":500`.
+
+And from the error table, which still has it after the logs have scrolled away:
+
+```powershell
+Invoke-RestMethod "$base/admin/errors?user_id=2&since=2026-12-15T12:00:00Z" -Headers @{ Authorization = "Bearer $env:ADMIN_TOKEN" }
+```
+
 ## Run the tests
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.
