@@ -382,8 +382,8 @@ Keys are managed only by a signed-in person, never by another key, so a leaked k
 
 - **Keys are hashed with SHA-256, not bcrypt.** Passwords use bcrypt because it is slow, which makes guessing a weak password expensive. A key is 32 random bytes (2^256 possibilities), so there is nothing to guess, and a fast hash is just as safe. It also lets every request find its key with one indexed lookup. If the database leaked, the hashes could not be used to call the API.
 - **Keys, not JWTs.** A signed token is checked without the database, which is also why it cannot be revoked before it expires. Looking up the key on every request is what makes revoking instant.
-- **The rate limit lives in the database.** Each key's row stores two numbers: tokens left and when. The refill is worked out from the time that has passed, so nothing ticks in the background. The limit survives a restart and is shared by every instance of the app. On PostgreSQL the row is locked during the update, so two requests at the same moment cannot both take the last token.
-- **The cost of that lock, and how it would scale.** Locking the key's row makes every request by one key wait its turn: a very busy key becomes a queue, one short transaction at a time, and each request pays a database write before it does any work. At this app's limit (10 at once, 1 a second) that queue never grows past a few requests, so correctness wins. With a much higher limit or much more traffic, I would move the bucket out of the database row: keep the token count in Redis and take tokens with one atomic command (a small Lua script doing the same arithmetic), so requests never wait on a row lock. Usage counting would move off the request path too: each instance adds to counters in memory and flushes them every few seconds with one `UPDATE ... SET request_count = request_count + n` per key, and one upsert per key per day. The price is that a crash can lose a few seconds of counts and the limit can be slightly loose between instances, which is fine for metering but is why the limit itself would live in Redis and not in memory.
+- **The rate limit lives in the database.** Each key's row stores two numbers: tokens left and when. The refill is worked out from the time that has passed, so nothing ticks in the background. The limit survives a restart and is shared by every instance of the app. A token is taken with one `UPDATE … WHERE` at least one token is available, and the database does the refill arithmetic itself; PostgreSQL locks the row for that one statement, so two requests at the same moment cannot both take the last token.
+- **The cost of that lock, and how it would scale.** Locking the key's row makes every request by one key wait its turn: a very busy key becomes a queue, and each request pays a database write before it does any work. The first version held the lock across a whole read-decide-write transaction, and the [load test](#load-testing) measured exactly this queue; taking the token in one statement made it about 2.5 times faster under load. At this app's limit (10 at once, 1 a second) the queue never grows past a few requests, so correctness wins. With a much higher limit or much more traffic, I would move the bucket out of the database row: keep the token count in Redis and take tokens with one atomic command (a small Lua script doing the same arithmetic), so requests never wait on a row lock. Usage counting would move off the request path too: each instance adds to counters in memory and flushes them every few seconds with one `UPDATE ... SET request_count = request_count + n` per key, and one upsert per key per day. The price is that a crash can lose a few seconds of counts and the limit can be slightly loose between instances, which is fine for metering but is why the limit itself would live in Redis and not in memory.
 - **Why a second limit per address.** The key limit alone has two gaps. Keys are free, so someone could make ten keys and get ten times the limit. And requests with made-up keys never reach a key's bucket at all, yet each one costs a database lookup. The address limit is checked first, before the key is even looked up, and closes both gaps. It is deliberately looser than the key limit, because many honest people can share one address (an office, a university, a mobile network), so a strict limit would punish them for each other. Addresses are stored only as SHA-256 hashes, and the worker deletes a bucket once it would be full again.
 - **Trusting `X-Forwarded-For` safely.** Behind Render's load balancer, every connection comes from the balancer, and the caller's real address is in `X-Forwarded-For`. Clients can send that header too, with anything in it, so the app trusts only the entries added by its own proxies: the last `TRUST_PROXY_HOPS` of them. Locally that setting is `0` and the header is ignored. The first time the app sees the header while it is ignored, it logs how many entries it had, which tells you the number to set.
 
@@ -655,6 +655,170 @@ The tasks themselves. A task belongs to a user, has jobs and notifications that 
 3. Under **Network Access**, allow `0.0.0.0/0`. Render's Free plan has no fixed outbound IP address, so Atlas cannot list it. The strong password and TLS then protect the database.
 4. Choose **Connect → Drivers** and copy the `mongodb+srv://…` string. Add the database name before the `?`, for example `…mongodb.net/tracker?retryWrites=true&w=majority`.
 5. In Render, add it as the `MONGODB_URL` secret on the tracker service and redeploy. The log shows `Activity feed: MongoDB` from the API and `Activity relay: copying outbox events to MongoDB` from the worker, and the indexes are created on that first start.
+
+## Load testing
+
+How the public API behaves under load, measured rather than guessed. The load test lives in [`load/api-load.ts`](load/api-load.ts) and every run's numbers are saved in [`load/results/`](load/results/).
+
+**Tool: autocannon**, not k6. It installs with `npm` as a dev dependency (k6 is a separate binary to install), the script is TypeScript like the rest of the repo, and a script can react to responses, so a client can create a task and then update and delete that same one. It runs in one Node process on the same machine as the server, so the script records its own CPU use to show the load generator is not the bottleneck, and it records every response time itself, because autocannon reports p97.5 rather than p95.
+
+**What a client does.** Setup acts like a developer: it signs up a throwaway account, signs in, mints a key with `POST /api/keys`, and creates 20 tasks. Then each client loops through 20 requests: 17 `GET /api/v1/tasks` (85% reads), then creates a task, updates it, and deletes it (15% writes). Deleting what it made keeps the account the same size for the whole run, so a later stage is not slower just because the list grew.
+
+**The rate limiter.** At 10 requests per burst and 1 a second per key, the Day 11 limit would turn any load test into a count of 429s. For local runs, two environment variables raise it: `API_KEY_RATE_LIMIT` and `API_ADDRESS_RATE_LIMIT`, each `"burst,perSecond"`. They raise the numbers but keep the check, so every request still runs the limiter's transaction and locks the key's row, and its cost is part of what is measured. They are never set on Render, where the published limits apply; the run against Render counts its 429s as part of the result instead.
+
+**Run it.** PostgreSQL and MongoDB in Docker, as in [Run the tests](#run-the-tests), and an empty database for the run:
+
+```powershell
+docker exec tracker-pgvector psql -U postgres -c "DROP DATABASE IF EXISTS tracker_load" -c "CREATE DATABASE tracker_load"
+$env:DATABASE_URL = 'postgres://postgres:localtest@127.0.0.1:55432/tracker_load'
+$env:MONGODB_URL = 'mongodb://127.0.0.1:27017/tracker_load'
+$env:API_KEY_RATE_LIMIT = '1000000,1000000'
+$env:API_ADDRESS_RATE_LIMIT = '1000000,1000000'
+$env:PORT = '8130'
+npm start
+```
+
+Then, in a second terminal:
+
+```powershell
+npm run load -- --connections 10 --duration 30 --label baseline
+```
+
+`--connections` takes a list (`10,50,100,250`): each value is one stage of `--duration` seconds, after a 5-second warm-up that is not recorded.
+
+**The machine.** Everything runs on one laptop: an Intel Core i7-14700HX (28 threads), Node.js 24, PostgreSQL 17 (pgvector) and MongoDB 8 in Docker Desktop. The load generator, the API and the databases share it. The worker is not running, so the numbers are the API's alone.
+
+### Baseline: 10 clients, 30 seconds
+
+Three back-to-back runs, to show how much the numbers move between runs ([`baseline.json`](load/results/baseline.json)):
+
+| Run | Requests/s | p50 | p95 | p99 | Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 652 | 15.0 ms | 20.1 ms | 22.7 ms | 0% |
+| 2 | 650 | 15.0 ms | 20.2 ms | 22.6 ms | 0% |
+| 3 | 629 | 15.4 ms | 21.0 ms | 24.3 ms | 0% |
+
+About 19,500 requests per run, none failed, and the load generator used about 5% of one CPU core. Runs vary by about 3%, so smaller differences later mean nothing.
+
+One thing stands out already. A 5-client trial run did 652 requests a second at a p50 of 7.5 ms. Doubling the clients to 10 did not add throughput at all; it doubled the latency. That is Little's law: requests in flight = throughput × time each one takes, so 10 = 650/s × 15 ms. When throughput stays flat and latency grows in step with the number of clients, requests are waiting in a queue somewhere. The ramp below shows where that limit is and what it costs at higher load.
+
+### Ramp: 1 to 250 clients, 30 seconds each
+
+The required stages are 10, 50, 100 and 250 clients; 1 and 5 are added because the baseline hinted that the limit sits below 10. Fresh database, stages in this order, 5-second warm-up ([`ramp-before.json`](load/results/ramp-before.json)):
+
+| Clients | Requests/s | p50 | p95 | p99 | Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 190 | 5.0 ms | 6.9 ms | 7.5 ms | 0% |
+| 5 | 633 | 7.5 ms | 10.6 ms | 16.4 ms | 0% |
+| 10 | 660 | 14.8 ms | 19.8 ms | 22.2 ms | 0% |
+| 50 | 567 | 86.2 ms | 106.1 ms | 126.7 ms | 0% |
+| 100 | 393 | 251.4 ms | 324.4 ms | 354.4 ms | 0% |
+| 250 | 340 | 735.6 ms | 950.0 ms | 1,071.3 ms | 0% |
+
+**The knee is between 5 and 10 clients, at about 650 requests a second.** From 1 to 5 clients, throughput grows 3.3× while p99 grows 2.2×: more clients means more work done. From 5 to 10, throughput grows 4% while p99 grows 35%. From there on p99 only climbs (×5.7, ×2.8, ×3.0) while throughput does not grow at all.
+
+**Past the knee, throughput falls.** A plain queue would keep throughput flat at its limit and only make each request wait longer. Here 250 clients get half the work done that 10 clients do. Extra clients are not just waiting their turn: they get in each other's way, which points at contention for something shared (a lock, a row, a connection), not at a slow query or a busy CPU. Nothing failed outright; the API stays correct and just gets slow, which at 250 clients means a p99 over one second.
+
+**Checking that order is not the cause.** Bigger stages ran later, so a server that slows down over time would look the same. The same stages in reverse order, on a fresh database ([`ramp-before-reversed.json`](load/results/ramp-before-reversed.json)):
+
+| Clients | Requests/s | p50 | p95 | p99 | Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 250 | 308 | 781.5 ms | 1,052.2 ms | 1,318.7 ms | 0% |
+| 100 | 326 | 309.1 ms | 365.1 ms | 408.9 ms | 0% |
+| 50 | 432 | 116.6 ms | 134.8 ms | 148.1 ms | 0% |
+| 10 | 451 | 21.6 ms | 28.2 ms | 32.3 ms | 0% |
+| 1 | 168 | 5.6 ms | 7.2 ms | 8.3 ms | 0% |
+
+Run first, 250 clients are just as slow, so concurrency itself is what hurts. But this run also shows a second effect: 10 clients after the heavy stages did 451 requests a second, against 660 on a fresh database. The server gets slower the more requests it has served. Both effects are leads for finding the bottleneck, below.
+
+### Finding the bottleneck
+
+Measured during a 250-client run, from three sides at once:
+
+- **The app** (`LOAD_DIAGNOSTICS=1`): once a second, the PostgreSQL pool's state, the process's CPU and the event loop's delay.
+- **PostgreSQL** ([`load/sample-postgres.ts`](load/sample-postgres.ts)): every 500 ms, what each of the app's connections is doing and, if it is waiting, on what.
+- **Time per statement**, from `pg_stat_statements` (the test container runs with `-c shared_preload_libraries=pg_stat_statements`).
+
+What they showed ([`diag-250-postgres.json`](load/results/diag-250-postgres.json)):
+
+| Where | What it showed |
+| --- | --- |
+| App pool | All 5 connections in use and **245 requests waiting** for one, the whole run. |
+| App CPU | 35 to 40% of one core, event loop delay 11 ms. The app is not short of CPU. |
+| PostgreSQL connections | Of the 5: **2.9 waiting for a row lock**, 1.4 idle in a transaction (holding a lock while Node prepares the next statement), 0.1 actually running a query. |
+| Which locks | The rate limiter's `SELECT … FROM api_keys WHERE id = $1 FOR UPDATE` (2.1 connections) and `SELECT … FROM rate_limit_buckets … FOR UPDATE` (0.7). |
+| Time per statement (25 s window) | Those two locking reads: **75 s** of database time. Every other statement together, including all task inserts, updates and deletes and the key lookup: under 1 s. List reads do not appear at all: the task list cache answers them. |
+
+**The bottleneck is the rate limiter's locking transaction, not the pool.** Every request from a key goes through two short transactions that each lock one hot row: the key's row (its token bucket) and the caller's address bucket. Each is a read, a decision in Node, then a write, so the lock is held across several round trips between Node and PostgreSQL. All the load test's requests use one key from one address, so they line up for those two rows one at a time. The waiting requests hold pool connections while they wait, so the pool fills up, and everything else, including reads that need no lock at all, queues behind them. That is also why throughput falls instead of levelling off: with more clients, Node takes longer to come back to a transaction that is holding a lock, so each holder keeps the lock longer.
+
+This is the cost the Day 11 section predicted ("a very busy key becomes a queue"), now measured.
+
+**Checking it is not the pool.** If the pool were the limit, a bigger pool would help. The same 250-client run with the pool raised from 5 to 20 connections ([`diag-250-pool20-postgres.json`](load/results/diag-250-pool20-postgres.json)):
+
+| Pool | Requests/s | p99 | Connections waiting on a row lock |
+| ---: | ---: | ---: | ---: |
+| 5 | 307 | 1,237 ms | 2.9 of 5 |
+| 20 | 406 | 1,144 ms | 17.6 of 20 |
+
+Four times the connections, and p99 barely moves: the extra connections join the same line for the same rows. (The pool went back to 5; that was an experiment, not the fix.)
+
+**The slowdown over time** fits the same picture. In 25 seconds each hot row was rewritten about 7,900 times, leaving hundreds of dead row versions behind on tables with one live row each (`api_keys`: 1 live, 458 dead). PostgreSQL cleans those up in the background, but until it does, each lock and update has more to step over. Fewer, shorter transactions on those rows help with both.
+
+### The fix: take a token in one statement
+
+One change, in one place: how the rate limiter takes a token ([`rate-limit.ts`](rate-limit.ts)). Before, it read the bucket with `SELECT … FOR UPDATE`, did the arithmetic in Node, and wrote the result back, all inside a transaction, so the row stayed locked across several round trips between Node and PostgreSQL. Now the database does the same arithmetic inside one statement:
+
+```sql
+UPDATE api_keys
+SET bucket_tokens = <tokens refilled for the time passed> - 1, bucket_updated_ms = $now, …
+WHERE id = $1 AND <tokens refilled for the time passed> >= 1
+RETURNING bucket_tokens
+```
+
+A row back means the request may go ahead; no row means the bucket is empty, and a second statement records the refused call and works out `Retry-After`. The row is still locked, so two requests cannot both take the last token (one that had to wait re-checks the `WHERE` against the newest version of the row), but only for one statement instead of a whole transaction. The address bucket uses the same helper as an `INSERT … ON CONFLICT DO UPDATE … WHERE`, which also creates the bucket on an address's first request. The existing test that fires 25 requests at once at a 10-token bucket still lets exactly 10 through, on SQLite and on PostgreSQL.
+
+What it gives up: the usage count is now a separate statement, so a crash between the two could miss counting one request. That is fine for metering.
+
+### Before and after
+
+The same ramp, same stages in the same order, fresh database each time ([`ramp-before.json`](load/results/ramp-before.json), [`ramp-after.json`](load/results/ramp-after.json)):
+
+| Clients | Requests/s | p50 | p95 | p99 | Errors |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 190 → 296 (1.6×) | 5.0 → 3.0 ms | 6.9 → 5.3 ms | 7.5 → 6.9 ms (−8%) | 0% → 0% |
+| 5 | 633 → 1,301 (2.1×) | 7.5 → 3.4 ms | 10.6 → 5.8 ms | 16.4 → 7.6 ms (−54%) | 0% → 0% |
+| 10 | 660 → 1,372 (2.1×) | 14.8 → 6.8 ms | 19.8 → 10.3 ms | 22.2 → 11.3 ms (−49%) | 0% → 0% |
+| 50 | 567 → 1,106 (2.0×) | 86.2 → 43.1 ms | 106 → 57.9 ms | 127 → 62.6 ms (−51%) | 0% → 0% |
+| 100 | 393 → 1,048 (2.7×) | 251 → 89.0 ms | 324 → 122 ms | 354 → 129 ms (−64%) | 0% → 0% |
+| 250 | 340 → 895 (2.6×) | 736 → 286 ms | 950 → 338 ms | 1,071 → 376 ms (−65%) | 0% → 0% |
+
+![p99 latency against concurrent clients, before and after the fix. Before climbs to 1,071 ms at 250 clients; after reaches 376 ms.](load/p99-by-clients.svg)
+
+The chart is drawn from the saved results by [`load/chart.ts`](load/chart.ts) (`node load/chart.ts`).
+
+Throughput doubles at every load, and p99 roughly halves from 5 clients up, falling by two thirds at 100 and 250. The knee is still between 5 and 10 clients, but it now sits at about 1,350 requests a second instead of 650, and below 250 clients p99 stays under 130 ms.
+
+**What the time goes to now.** The same 250-client diagnostic run after the fix ([`diag-250-after-postgres.json`](load/results/diag-250-after-postgres.json)): in the same 25 seconds PostgreSQL handled three times as many requests (24,250 against 7,941), connections waiting on a row lock fell from 2.9 of 5 to 0.9, and each rate limit statement takes about half a millisecond. The pool is still full with 245 requests waiting, but now for a different reason: each request makes four short trips to the database one after another (address bucket, key lookup, key bucket, usage count), each its own commit, and PostgreSQL sees the connections idle between them for much of the time while Node gets round to the next one. That makes the next fix one to measure rather than guess, as before: fewer round trips per request (the key lookup, bucket and usage count in one statement), and only then a pool sized from that data.
+
+### One gentle run against Render
+
+The deployed app is on Render's free plan, so this is not a load test: 10 clients **sharing 5 requests a second** (`--rate 5`) for 15 seconds, about 75 requests per run, with the real limits (a burst of 10, then 1 a second per key). [`load/render-run.ts`](load/render-run.ts) does it: it asks for a key made on the live site's API keys page (typed at a hidden prompt, or read from `load/render-key.txt`, which git ignores, and never saved), checks it, waits 16 minutes so the service can spin down, then runs once "cold" and once warm right after.
+
+```powershell
+node load/render-run.ts
+```
+
+| Run | First request | Req/s | p50 | p95 | p99 | Allowed | 429s | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| After 16 minutes idle ([`render-cold.json`](load/results/render-cold.json)) | 509 ms | 4.9 | 292 ms | 660 ms | 1,058 ms | 23 | 52 | 0% |
+| Right after ([`render-warm.json`](load/results/render-warm.json)) | 309 ms | 4.9 | 122 ms | 217 ms | 301 ms | 18 | 57 | 0% |
+
+**What it shows.**
+
+- **The service did not spin down.** A real cold start on the free plan takes tens of seconds while the instance boots, and the first request took half a second. Something reached the service during the wait, so the "cold" run is really "after 16 minutes without load test traffic". (An earlier attempt was kept awake by the API keys page, which checks usage every 5 seconds; this time the cause is unknown.) A true cold-start number needs a run with no tab of the site open anywhere.
+- **The first 15 seconds after idle are still slower**: p50 292 ms against 122 ms warm, and p99 1,058 ms against 301 ms. The likely cause is the database rather than the app: Neon's free plan suspends the database after a few minutes without queries, so the first queries wait for it to resume and the pool's connections are opened again. The data here does not prove that; it would take the server's own timings (`LOAD_DIAGNOSTICS=1`) on Render.
+- **429s are most of the traffic, as designed.** About 70% of requests were refused: a burst of 10, then 1 a second for 15 seconds, is about 25 allowed out of 75. None of the 150 requests failed in any other way. One client's task create got through in each run, but its update and delete were refused, so each run left one "Load test task" in the account.
+- **Warm latency on Render (122 ms p50) is about 40 times the local 3 ms.** Every request crosses the internet to Render and then to Neon in another network, and the free instance has a fraction of a CPU. Those round trips, not the code, set Render's floor.
 
 ## Run the tests
 

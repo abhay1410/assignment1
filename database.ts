@@ -23,6 +23,8 @@ export interface TaskDatabase {
    */
   withTransaction<T>(work: (tx: TaskTransaction) => Promise<T>): Promise<T>;
   close(): void | Promise<void>;
+  /** PostgreSQL only: the connection pool right now, for load test diagnostics. */
+  poolStats?(): { max: number; open: number; idle: number; waiting: number };
 }
 
 const aiGeneratedColumn = "ai_generated INTEGER NOT NULL DEFAULT 0 CHECK (ai_generated IN (0, 1))";

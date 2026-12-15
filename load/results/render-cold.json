@@ -1,0 +1,33 @@
+{
+  "label": "render-cold",
+  "target": "remote",
+  "at": "2026-12-15T12:11:14.851Z",
+  "keyBurstLimit": 10,
+  "firstRequestMs": 509,
+  "overallRate": 5,
+  "durationSeconds": 15,
+  "stages": [
+    {
+      "connections": 10,
+      "seconds": 15.2,
+      "responses": 75,
+      "requestsPerSecond": 4.9,
+      "latencyMs": {
+        "p50": 291.5,
+        "p95": 660.1,
+        "p99": 1057.9,
+        "max": 1057.9,
+        "mean": 299.6
+      },
+      "statuses": {
+        "200": 22,
+        "201": 1,
+        "429": 52
+      },
+      "rateLimited": 52,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 1.3
+    }
+  ]
+}

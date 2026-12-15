@@ -1,0 +1,75 @@
+{
+  "label": "baseline",
+  "target": "local",
+  "at": "2026-12-09T19:08:54.255Z",
+  "keyBurstLimit": 1000000,
+  "durationSeconds": 30,
+  "stages": [
+    {
+      "connections": 10,
+      "seconds": 30,
+      "responses": 19569,
+      "requestsPerSecond": 651.6,
+      "latencyMs": {
+        "p50": 15,
+        "p95": 20.1,
+        "p99": 22.7,
+        "max": 58.2,
+        "mean": 15.3
+      },
+      "statuses": {
+        "200": 17615,
+        "201": 981,
+        "204": 973
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 6
+    },
+    {
+      "connections": 10,
+      "seconds": 30,
+      "responses": 19524,
+      "requestsPerSecond": 650.3,
+      "latencyMs": {
+        "p50": 15,
+        "p95": 20.2,
+        "p99": 22.6,
+        "max": 48.4,
+        "mean": 15.4
+      },
+      "statuses": {
+        "200": 17575,
+        "201": 978,
+        "204": 971
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 5.4
+    },
+    {
+      "connections": 10,
+      "seconds": 30,
+      "responses": 18906,
+      "requestsPerSecond": 629.4,
+      "latencyMs": {
+        "p50": 15.4,
+        "p95": 21,
+        "p99": 24.3,
+        "max": 36,
+        "mean": 15.9
+      },
+      "statuses": {
+        "200": 17018,
+        "201": 947,
+        "204": 941
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 4.7
+    }
+  ]
+}

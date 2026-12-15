@@ -107,7 +107,8 @@ export async function setUpSchema(database: TaskDatabase, log: Pick<Console, "in
 }
 
 export async function openPostgresDatabase(connectionString: string): Promise<TaskDatabase> {
-  const pool = new Pool({ connectionString, max: 5, connectionTimeoutMillis: 10_000 });
+  const poolMax = 5;
+  const pool = new Pool({ connectionString, max: poolMax, connectionTimeoutMillis: 10_000 });
   pool.on("error", () => console.error("An idle PostgreSQL connection closed unexpectedly."));
 
   const database: TaskDatabase = {
@@ -142,6 +143,9 @@ export async function openPostgresDatabase(connectionString: string): Promise<Ta
       } finally {
         client.release(discardClient);
       }
+    },
+    poolStats() {
+      return { max: poolMax, open: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount };
     },
     close() {
       return pool.end();

@@ -1,0 +1,31 @@
+{
+  "label": "diag-250-pool20",
+  "target": "local",
+  "at": "2026-12-09T19:26:46.809Z",
+  "keyBurstLimit": 1000000,
+  "durationSeconds": 30,
+  "stages": [
+    {
+      "connections": 250,
+      "seconds": 30.1,
+      "responses": 12234,
+      "requestsPerSecond": 406,
+      "latencyMs": {
+        "p50": 595.5,
+        "p95": 858.7,
+        "p99": 1143.6,
+        "max": 1261.2,
+        "mean": 609.2
+      },
+      "statuses": {
+        "200": 10997,
+        "201": 737,
+        "204": 500
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 8.1
+    }
+  ]
+}

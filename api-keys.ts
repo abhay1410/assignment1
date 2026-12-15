@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { DatabaseRow, TaskDatabase } from "./database.ts";
-import { peekBucket, usageDay } from "./rate-limit.ts";
+import { peekBucket, rateLimitPolicy, usageDay, type RateLimitPolicy } from "./rate-limit.ts";
 
 // ---- API keys ------------------------------------------------------------------------
 // A session cookie is for a person in a browser: it is set at login, sent automatically, and
@@ -89,7 +89,7 @@ export type ApiKeySummary = {
 const summaryColumns =
   "id, name, key_hint, scopes, created_at, expires_at, revoked_at, replaced_by, last_used_at, request_count, bucket_tokens, bucket_updated_ms";
 
-function toSummary(row: DatabaseRow, nowMs: number): ApiKeySummary {
+function toSummary(row: DatabaseRow, nowMs: number, policy: RateLimitPolicy): ApiKeySummary {
   return {
     id: Number(row.id),
     name: String(row.name),
@@ -105,6 +105,7 @@ function toSummary(row: DatabaseRow, nowMs: number): ApiKeySummary {
       row.bucket_tokens === null ? null : Number(row.bucket_tokens),
       row.bucket_updated_ms === null ? null : Number(row.bucket_updated_ms),
       nowMs,
+      policy,
     ),
   };
 }
@@ -119,6 +120,7 @@ const dayMs = 24 * 60 * 60 * 1000;
 /** Inserts a key row (inside or outside a transaction) and returns its summary with the raw key. */
 async function insertKey(
   q: Pick<TaskDatabase, "query">, userId: number, name: string, scopes: readonly string[], createdAt: Date, expiresAt: string | null,
+  policy: RateLimitPolicy,
 ) {
   const key = apiKeyPrefix + randomBytes(32).toString("base64url");
   const [row] = await q.query(
@@ -126,7 +128,7 @@ async function insertKey(
       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${summaryColumns}`,
     [userId, name, hashApiKey(key), key.slice(-4), scopes.join(" "), createdAt.toISOString(), expiresAt],
   );
-  return { ...toSummary(row, createdAt.getTime()), key };
+  return { ...toSummary(row, createdAt.getTime(), policy), key };
 }
 
 const keyFormat = /^tk_live_[A-Za-z0-9_-]{43}$/;
@@ -135,7 +137,7 @@ const keyFormat = /^tk_live_[A-Za-z0-9_-]{43}$/;
 export type ApiCaller = { keyId: number | undefined; userId: number; scopes: readonly ApiScope[] };
 export type KeyRejection = "invalid" | "revoked" | "expired";
 
-export function createApiKeyStore(database: TaskDatabase, now = Date.now) {
+export function createApiKeyStore(database: TaskDatabase, now = Date.now, policy: RateLimitPolicy = rateLimitPolicy) {
   return {
     /** Makes a key. The returned `key` is the only copy that will ever exist outside the caller. */
     async create(userId: number, input: z.infer<typeof createKeyInput>) {
@@ -143,7 +145,7 @@ export function createApiKeyStore(database: TaskDatabase, now = Date.now) {
       const expiresAt = input.expires_at ? new Date(input.expires_at) : null;
       if (expiresAt && expiresAt <= createdAt) throw new KeyInputError("expires_at must be in the future.");
 
-      return insertKey(database, userId, input.name, input.scopes, createdAt, expiresAt?.toISOString() ?? null);
+      return insertKey(database, userId, input.name, input.scopes, createdAt, expiresAt?.toISOString() ?? null, policy);
     },
 
     /**
@@ -163,7 +165,7 @@ export function createApiKeyStore(database: TaskDatabase, now = Date.now) {
         if (old.revoked_at !== null || old.replaced_by !== null || (oldExpiry !== null && oldExpiry <= nowMs)) return "not_active";
 
         const created = await insertKey(tx, userId, String(old.name), String(old.scopes).split(" "), new Date(nowMs),
-          old.expires_at === null ? null : String(old.expires_at));
+          old.expires_at === null ? null : String(old.expires_at), policy);
         // The old key now expires in 24 h, or sooner if it was going to expire anyway.
         const retireAt = Math.min(oldExpiry ?? Infinity, nowMs + rotationGraceMs);
         await tx.query("UPDATE api_keys SET expires_at = $2, replaced_by = $3 WHERE id = $1",
@@ -208,7 +210,7 @@ export function createApiKeyStore(database: TaskDatabase, now = Date.now) {
     async list(userId: number) {
       const rows = await database.query(`SELECT ${summaryColumns} FROM api_keys WHERE user_id = $1 ORDER BY id DESC`, [userId]);
       const nowMs = now();
-      return rows.map((row) => toSummary(row, nowMs));
+      return rows.map((row) => toSummary(row, nowMs, policy));
     },
 
     /**

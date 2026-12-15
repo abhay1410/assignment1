@@ -1,0 +1,161 @@
+{
+  "label": "diag-250",
+  "samples": 50,
+  "connections": {
+    "active, waiting on Lock:tuple": 1.5,
+    "active, waiting on Lock:transactionid": 1.4,
+    "idle in transaction": 1.4,
+    "idle": 0.4,
+    "active, waiting on IO:WalSync": 0.2,
+    "active": 0.1,
+    "active, waiting on LWLock:WALWrite": 0,
+    "active, waiting on LWLock:BufferContent": 0
+  },
+  "waitingForLocks": {
+    "SELECT bucket_tokens, bucket_updated_ms FROM api_keys WHERE id = $1 FOR UPDATE": 2.1,
+    "SELECT tokens, updated_ms FROM rate_limit_buckets WHERE name = $1 FOR UPDATE": 0.7,
+    "INSERT INTO rate_limit_buckets (name, tokens, updated_ms) VALUES ($1, $2, $3) ON CONFLICT ": 0.1
+  },
+  "tableChanges": [
+    {
+      "table": "activity_outbox",
+      "inserted": 1250,
+      "updated": 0,
+      "hotUpdated": 0,
+      "deleted": 0,
+      "liveRows": 1520,
+      "deadRows": 0
+    },
+    {
+      "table": "api_key_usage",
+      "inserted": 0,
+      "updated": 7908,
+      "hotUpdated": 7908,
+      "deleted": 0,
+      "liveRows": 1,
+      "deadRows": 328
+    },
+    {
+      "table": "api_keys",
+      "inserted": 0,
+      "updated": 7908,
+      "hotUpdated": 7698,
+      "deleted": 0,
+      "liveRows": 1,
+      "deadRows": 458
+    },
+    {
+      "table": "jobs",
+      "inserted": 500,
+      "updated": 0,
+      "hotUpdated": 0,
+      "deleted": 250,
+      "liveRows": 520,
+      "deadRows": 250
+    },
+    {
+      "table": "rate_limit_buckets",
+      "inserted": 0,
+      "updated": 7797,
+      "hotUpdated": 7692,
+      "deleted": 0,
+      "liveRows": 1,
+      "deadRows": 297
+    },
+    {
+      "table": "tasks",
+      "inserted": 500,
+      "updated": 500,
+      "hotUpdated": 473,
+      "deleted": 250,
+      "liveRows": 520,
+      "deadRows": 396
+    }
+  ],
+  "slowestStatementsByTotalTime": [
+    {
+      "query": "SELECT bucket_tokens, bucket_updated_ms FROM api_keys WHERE id = $1 FOR UPDATE",
+      "calls": "7941",
+      "total_ms": "54077.4",
+      "mean_ms": "6.810",
+      "max_ms": "150.1"
+    },
+    {
+      "query": "SELECT tokens, updated_ms FROM rate_limit_buckets WHERE name = $1 FOR UPDATE",
+      "calls": "8000",
+      "total_ms": "20972.9",
+      "mean_ms": "2.622",
+      "max_ms": "14.2"
+    },
+    {
+      "query": "INSERT INTO rate_limit_buckets (name, tokens, updated_ms) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING",
+      "calls": "8000",
+      "total_ms": "2223.3",
+      "mean_ms": "0.278",
+      "max_ms": "10.4"
+    },
+    {
+      "query": "UPDATE api_keys SET bucket_tokens = $2, bucket_updated_ms = $3, last_used_at = $4, request_count = request_cou",
+      "calls": "7941",
+      "total_ms": "123.0",
+      "mean_ms": "0.015",
+      "max_ms": "0.2"
+    },
+    {
+      "query": "INSERT INTO api_key_usage (key_id, day, request_count) VALUES ($1, $2, $3) ON CONFLICT (key_id, day) DO UPDATE",
+      "calls": "7941",
+      "total_ms": "121.5",
+      "mean_ms": "0.015",
+      "max_ms": "0.2"
+    },
+    {
+      "query": "UPDATE rate_limit_buckets SET tokens = $2, updated_ms = $3 WHERE name = $1",
+      "calls": "8000",
+      "total_ms": "91.3",
+      "mean_ms": "0.011",
+      "max_ms": "0.4"
+    },
+    {
+      "query": "INSERT INTO tasks (user_id, title, description, status, ai_generated, remind_at) VALUES ($1, $2, $3, $4, $5, $",
+      "calls": "500",
+      "total_ms": "50.6",
+      "mean_ms": "0.101",
+      "max_ms": "0.6"
+    },
+    {
+      "query": "INSERT INTO activity_outbox (user_id, event, created_at, run_at) VALUES ($1, $2, $3, $4)",
+      "calls": "1250",
+      "total_ms": "49.2",
+      "mean_ms": "0.039",
+      "max_ms": "0.2"
+    },
+    {
+      "query": "SELECT id, user_id, scopes, expires_at, revoked_at FROM api_keys WHERE key_hash = $1",
+      "calls": "7998",
+      "total_ms": "47.5",
+      "mean_ms": "0.006",
+      "max_ms": "0.1"
+    },
+    {
+      "query": "INSERT INTO jobs (type, task_id, payload, run_at) VALUES ('embed_task', NEW.id, json_build_object('task_id', N",
+      "calls": "500",
+      "total_ms": "20.3",
+      "mean_ms": "0.041",
+      "max_ms": "0.3"
+    },
+    {
+      "query": "UPDATE tasks SET title = COALESCE($1, title), description = CASE WHEN $2 = $9 THEN $3 ELSE description END, st",
+      "calls": "500",
+      "total_ms": "18.7",
+      "mean_ms": "0.037",
+      "max_ms": "0.1"
+    },
+    {
+      "query": "DELETE FROM tasks WHERE id = CAST($1 AS BIGINT) AND user_id = $2 RETURNING id, title, description, status, cre",
+      "calls": "250",
+      "total_ms": "8.8",
+      "mean_ms": "0.035",
+      "max_ms": "0.3"
+    }
+  ]
+}

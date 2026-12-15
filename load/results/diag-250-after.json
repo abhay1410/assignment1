@@ -1,0 +1,31 @@
+{
+  "label": "diag-250-after",
+  "target": "local",
+  "at": "2026-12-09T19:33:45.279Z",
+  "keyBurstLimit": 1000000,
+  "durationSeconds": 30,
+  "stages": [
+    {
+      "connections": 250,
+      "seconds": 30.2,
+      "responses": 28250,
+      "requestsPerSecond": 936.9,
+      "latencyMs": {
+        "p50": 259.8,
+        "p95": 323.8,
+        "p99": 348.5,
+        "max": 555.8,
+        "mean": 264.7
+      },
+      "statuses": {
+        "200": 25500,
+        "201": 1500,
+        "204": 1250
+      },
+      "rateLimited": 0,
+      "errorRate": 0,
+      "socketErrors": 0,
+      "clientCpuPercent": 11
+    }
+  ]
+}
