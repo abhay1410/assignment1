@@ -8,6 +8,67 @@ A web app and REST API for saving and managing personal tasks. The TypeScript an
 
 Render’s Free plan can take about a minute to wake after 15 minutes without traffic. With hosted PostgreSQL configured, the database stores accounts and tasks independently of the Render container, so they survive its redeploys and restarts. [Render Free plan limits](https://render.com/docs/free#free-web-services)
 
+## Architecture
+
+A task tracker for people (browser, session cookie) and programs (API key), built over 13 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
+
+```mermaid
+flowchart LR
+  B[Browser<br/>session cookie] -->|HTTPS + WebSocket| R
+  P[Program<br/>API key] -->|HTTPS /api/v1| R
+  R[Render proxy<br/>TLS, X-Forwarded-For] --> API
+
+  subgraph SVC["One Render free instance (render-service.ts runs both)"]
+    API["API process (server.ts)<br/>request id + JSON log line<br/>rate limits, auth, scopes<br/>routes, WebSocket fan-out<br/>in memory: list cache, metrics"]
+    W["Worker process (worker.ts)<br/>reminders, embeddings<br/>outbox relay, janitors"]
+  end
+
+  API -->|tasks, sessions, keys, buckets,<br/>jobs + outbox in the same transaction| PG[("PostgreSQL (Neon)<br/>+ pgvector")]
+  W -->|claim jobs and outbox rows<br/>FOR UPDATE SKIP LOCKED| PG
+  W -->|copy events, idempotent _id| M[("MongoDB (Atlas)<br/>activity feed")]
+  API -->|read the feed| M
+  API -->|Smart Add| G[Groq LLM]
+```
+
+**One request, end to end.** The Render proxy terminates TLS and adds `X-Forwarded-For`. The API gives the request an id (the caller's `X-Request-Id`, or a new one) and starts timing it. For `/api/v1` it charges the caller's address and then the key's token bucket, each one atomic `UPDATE` in PostgreSQL (Day 12's fix). It looks up the key by its SHA-256 hash, or the session cookie by its hash, and checks the scope. The route does its work: a task write commits the task, its activity event (outbox) and any reminder or embedding job in **one transaction**; a list read goes through the per-user cache. After the commit, the change is pushed to that user's open WebSockets. The answer carries `X-Request-Id`; the request leaves one JSON log line and lands in the `/metrics` counters and histogram; an unhandled error becomes a clean 500 with the id, and a row in `error_events`.
+
+**Data stores, and why each exists**
+
+| Store | Holds | Why this one |
+| --- | --- | --- |
+| **PostgreSQL** (Neon; SQLite locally and in most tests) | Users, sessions, tasks and their vectors (pgvector), API keys and usage, rate limit buckets, the `jobs` queue, the activity outbox, `error_events` | The source of truth. Transactions are what make "task + event + job, all or nothing" possible, so the queue and the outbox live here, next to the data they describe. `FOR UPDATE SKIP LOCKED` makes it a safe work queue for several workers. pgvector ranks search results inside the database instead of loading every vector. Rate limits live here so they survive restarts and are shared by every instance. |
+| **MongoDB** (Atlas) | The activity feed: one document per change, with a snapshot of the task | An append-only, per-user history that is read newest first and expires by itself (TTL index), with documents whose shape varies by event. It is not trusted with anything the app cannot lose: the outbox in PostgreSQL is the record until the copy is done. |
+| **In memory** (each API process) | The task list cache (30 s, per user), Smart Add drafts, WebSocket connections and their sequence numbers, the login attempt limiter, `/metrics` counters | Things that are cheap to lose: a restart only means a cache miss, a reconnect, or a counter starting at 0. All of it is per process, which is exactly what has to change with a second instance (below). |
+| **The model in each process** | The embedding model (a 23 MB download; with it loaded in both processes the container used about 350 MB) | The API embeds search text and the worker embeds tasks, locally, with no paid API and no data leaving the service. |
+
+**Background processes, and what happens when each dies**
+
+| Process | Does | When it dies |
+| --- | --- | --- |
+| **Reminder worker** (in `worker.ts`) | Claims due `task_reminder` jobs, writes the notification, marks them done; 5 attempts with backoff, then `dead` | Reminders wait in `jobs`, nothing is lost. A job claimed mid-crash is taken again after its 60 s claim expires, and the `deliveries` row stops a double notification. The API does not notice; `tracker_jobs_oldest_due_seconds` and `/readyz` (`worker: behind`) do, and alert 3 pages after 10 minutes. |
+| **Embedding worker** | Turns new or edited tasks into vectors | New tasks are left out of search, which says how many (`not_embedded`); nothing else is affected. Dead jobs are retried every 15 minutes, so no task stays unsearchable for good. |
+| **Outbox relay** | Copies outbox rows to MongoDB, never gives up on one | The feed stops updating; events queue in PostgreSQL for up to 30 days and arrive late, each exactly once, at the time of the change. |
+| **Janitors** | Delete old rate limit rows, usage days, outbox rows and errors | Tables grow slowly. Nothing breaks for weeks. |
+| **WebSocket fan-out** (inside the API) | Pushes each committed change to the user's other tabs | If the API restarts, sockets drop; the page reconnects with backoff (1 s, doubling to 30 s) and reloads the list, so it catches up. A missed event is detected by its sequence number and also reloads. |
+| **The whole worker process** | All of the above | [`render-service.ts`](render-service.ts) treats either process exiting as fatal and stops the service, so Render restarts both. A crash is loud. A worker that **hangs** without exiting is the quiet case, which is why the backlog age is measured. |
+
+**Top three failure modes, and what the system does**
+
+1. **The task database is down or slow** (Neon outage, free-plan pause, pool exhausted). Everything that matters stops, including sign-in, since sessions live there too. What happens: requests fail fast with a clean 500 and a request id (the pool gives up after 10 s), `/readyz` says 503 `not_ready` within a second, `/metrics` says `tracker_database_up 0`, and no partial writes exist (every write is one transaction). The worker's loops log errors and keep polling, so they resume by themselves. Alert 2 pages. Day 12 showed the subtler version: one hot row made the pool queue up, fixed with atomic updates.
+2. **The worker stops doing its work** (crash, hang, or the model failing to load). The API looks perfectly healthy while reminders go late and the feed freezes. The load run showed how fast it builds: about 200 waiting outbox events a second at 1,400 requests a second. What happens: all work is durable in PostgreSQL and claimed with expiring claims, so nothing is lost and a restart catches up in order. The backlog age is a metric, `/readyz` reports `behind`, and alert 3 pages.
+3. **The free instance itself:** it sleeps after 15 minutes idle (a cold start takes tens of seconds, and reminders due while asleep fire late), it has a fraction of a CPU, and the two processes hold the model twice, about 350 MB of 512 MB. A memory spike can get the whole service killed. What happens: Render restarts it and the durable queues mean nothing is lost, only late. Nothing in the code can fix this; it is the first thing to change.
+
+MongoDB being down is deliberately not on the list: task writes never touch it, the feed answers 503 after 5 seconds, `/readyz` says `degraded` but keeps serving, and the outbox holds the events until it is back.
+
+**What I would change first at 10x traffic**
+
+1. **Move off the single free instance:** the API as its own always-on service with two or more instances, and the worker as a separate background worker. This comes first because it is the actual limit, measured: the code served 1,400 requests a second on a laptop, while Render's free instance gave a warm p50 of 122 ms at 5 requests a second, sleeps, and shares 512 MB between two copies of the model. Every other improvement is capped by it. It also removes failure mode 3, and it means a worker crash or a busy embedding batch can no longer take the API down with it.
+2. **Redis, because of item 1.** With two API instances, everything "in memory" above breaks in a specific way. A write on instance A leaves B's cache serving an old list for up to 30 s and never reaches sockets connected to B, and the login limiter counts per instance. Redis Pub/Sub carries each committed change to every instance (to fan out to its sockets and clear its cache), and a shared Redis cache and limiter replace the per-process ones.
+3. **Fewer database round trips per API request.** After Day 12's fix, each `/api/v1` request still makes four short trips one after another (address bucket, key lookup, key bucket, usage count). Measure first, then fold them into one statement, then size the pool from data. That raises what each instance can do, which only matters once item 1 lets the instances exist.
+4. **One copy of the embedding model:** a small embedding service, or a hosted embeddings API, instead of a copy in every process.
+
+The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [load testing](#load-testing), [observability](#observability).
+
 ## Run it locally
 
 Use Node.js 24 or newer. From the project directory, run:
@@ -60,7 +121,7 @@ Render is connected to the GitHub repository and uses **On Commit** for `main`. 
 
 ### Set up persistent storage
 
-Create a Neon Free PostgreSQL project and copy its TLS-enabled connection URL from the **Connect** dialog. In Render, open the tracker service’s **Environment** tab and add the URL as the `DATABASE_URL` secret. Apply it on the next deploy. The server creates its tables on first start and logs `Task database: PostgreSQL` when it is ready. [Connect to Neon](https://neon.com/docs/connect/connect-from-any-app) · [Render environment variables](https://render.com/docs/configure-environment-variables)
+Create a Neon Free PostgreSQL project and copy its TLS-enabled connection URL from the **Connect** dialog. In Render, open the tracker service’s **Environment** tab and add the URL as the `DATABASE_URL` secret. Apply it on the next deploy. The server creates its tables on first start and logs `"message":"Task API listening"` with `"database":"postgres"` when it is ready. [Connect to Neon](https://neon.com/docs/connect/connect-from-any-app) · [Render environment variables](https://render.com/docs/configure-environment-variables)
 
 The first switch from hosted SQLite starts with an empty PostgreSQL database. Create a live account after that deploy. Local development continues to use its own `tasks.sqlite` file by default.
 
@@ -565,7 +626,7 @@ npm start          # the API: queues events in the outbox
 npm run worker     # in a second terminal: copies them to MongoDB
 ```
 
-The server logs `Activity feed: MongoDB` and the worker logs `Activity relay: copying outbox events to MongoDB`. Without the worker, events wait in the outbox and the feed does not update. Without `MONGODB_URL` the server logs `Activity feed: off`, nothing is queued, and `GET /activity` answers `503`; everything else works as before. [`scripts/mongo-demo.ts`](scripts/mongo-demo.ts) shows documents and BSON types in a throwaway database.
+The server's `Task API listening` line says `"activity_feed":"mongodb"` and the worker's `Worker started` line says `"activity_relay":"mongodb"`. Without the worker, events wait in the outbox and the feed does not update. Without `MONGODB_URL` both say `off`, nothing is queued, and `GET /activity` answers `503`; everything else works as before. [`scripts/mongo-demo.ts`](scripts/mongo-demo.ts) shows documents and BSON types in a throwaway database.
 
 ```powershell
 curl.exe --cookie $cookies "$api/activity?limit=2"
@@ -660,7 +721,7 @@ The tasks themselves. A task belongs to a user, has jobs and notifications that 
 2. Under **Database Access**, add a database user with a generated password.
 3. Under **Network Access**, allow `0.0.0.0/0`. Render's Free plan has no fixed outbound IP address, so Atlas cannot list it. The strong password and TLS then protect the database.
 4. Choose **Connect → Drivers** and copy the `mongodb+srv://…` string. Add the database name before the `?`, for example `…mongodb.net/tracker?retryWrites=true&w=majority`.
-5. In Render, add it as the `MONGODB_URL` secret on the tracker service and redeploy. The log shows `Activity feed: MongoDB` from the API and `Activity relay: copying outbox events to MongoDB` from the worker, and the indexes are created on that first start.
+5. In Render, add it as the `MONGODB_URL` secret on the tracker service and redeploy. The log shows `"activity_feed":"mongodb"` from the API and `"activity_relay":"mongodb"` from the worker, and the indexes are created on that first start.
 
 ## Load testing
 
