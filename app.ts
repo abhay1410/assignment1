@@ -5,6 +5,7 @@ import { z } from "zod";
 import { logger as rootLogger, requestContext, requestIdFrom, type Logger } from "./log.ts";
 import { errorRecorder, listErrors } from "./error-log.ts";
 import { createMetrics } from "./metrics.ts";
+import { checkReadiness } from "./readiness.ts";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import { addressRateLimitPolicy, chargeAddress, chargeApiKey, clientAddress, rateLimitPolicy, type RateLimitPolicy } from "./rate-limit.ts";
 import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
@@ -314,7 +315,7 @@ export function createTaskServer(
   secureCookies = false,
   {
     cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now, trustProxyHops = 0,
-    keyRateLimit = rateLimitPolicy, addressRateLimit = addressRateLimitPolicy, log: baseLog = rootLogger, adminToken,
+    keyRateLimit = rateLimitPolicy, addressRateLimit = addressRateLimitPolicy, log: baseLog = rootLogger, adminToken, maxJobDelaySeconds,
   }: {
     cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder; activity?: ActivityStore;
     /** The clock for API keys (expiry, rate limits). Tests pass their own. */
@@ -327,6 +328,8 @@ export function createTaskServer(
     log?: Logger;
     /** The bearer token for GET /admin/errors. Unset: the endpoint answers 404, as if it did not exist. */
     adminToken?: string;
+    /** /readyz reports the worker as behind when a due job has waited longer than this. */
+    maxJobDelaySeconds?: number;
   } = {},
 ) {
   // This app's errors also go to its database's error_events table (error-log.ts).
@@ -547,6 +550,18 @@ export function createTaskServer(
           return;
         }
         sendJson(response, 200, { ok: true });
+        return;
+      }
+      // Liveness vs readiness: /healthz above says only that this process answers HTTP (restart it
+      // if not); /readyz says whether it can do its work (send it traffic or not). See readiness.ts.
+      if (path === "/readyz") {
+        response.setHeader("Cache-Control", "no-store");
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+        const { httpStatus, ...readiness } = await checkReadiness({ database, activity, now, maxJobDelaySeconds });
+        sendJson(response, httpStatus, readiness);
         return;
       }
       if (path === "/metrics") {

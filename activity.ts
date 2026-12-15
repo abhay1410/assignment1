@@ -41,6 +41,8 @@ export interface ActivityStore {
   list(userId: number, options?: { before?: string; limit?: number }): Promise<ActivityPage>;
   /** How many events are stored, for /metrics. MongoDB answers from collection metadata (cheap, approximate). */
   count?(): Promise<number>;
+  /** Throws if the store cannot be reached, for /readyz. */
+  ping?(): Promise<void>;
 }
 
 // ---- Dedupe: one document per outbox row ---------------------------------------
@@ -133,6 +135,7 @@ export function createMongoActivityStore(database: Db, now = () => new Date()): 
 
   return {
     count: () => withinTimeout(collection.estimatedDocumentCount(), 1_000),
+    ping: async () => { await withinTimeout(database.command({ ping: 1 }), 1_000); },
     async record(input, { at = now(), outboxId } = {}) {
       try {
         await collection.insertOne({ ...input, at, _id: documentId({ at, outboxId }) } as ActivityDocument);
@@ -174,6 +177,7 @@ export function createMemoryActivityStore(now = () => new Date()): ActivityStore
   return {
     documents,
     count: async () => documents.length,
+    ping: async () => {},
     async record(input, { at = now(), outboxId } = {}) {
       const _id = documentId({ at, outboxId });
       if (documents.some((document) => document._id.equals(_id))) return false;

@@ -21,6 +21,8 @@ const server = createTaskServer(database, createGroqTaskParser(process.env.GROQ_
   addressRateLimit: rateLimitPolicyFromEnv(process.env.API_ADDRESS_RATE_LIMIT, addressRateLimitPolicy),
   // GET /admin/errors needs this as a bearer token; without it the endpoint does not exist.
   adminToken: process.env.ADMIN_TOKEN || undefined,
+  // /readyz calls the worker "behind" past this many seconds of delay on a due job (default 300).
+  maxJobDelaySeconds: Number(process.env.READY_MAX_JOB_DELAY_SECONDS) || undefined,
 });
 
 // Load test diagnostics ("Load testing" in the README): once a second, how busy the process and

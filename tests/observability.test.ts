@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { routeOf } from "../app.ts";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { test, type TestContext } from "node:test";
+import { createMemoryActivityStore, type ActivityStore } from "../activity.ts";
+import { createTaskServer, routeOf } from "../app.ts";
+import type { TaskDatabase } from "../database.ts";
 import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
 import { errorRecorder, errorsPerMinute, purgeErrorEvents } from "../error-log.ts";
 import { createMetrics, latencyBucketsMs, statusClass } from "../metrics.ts";
@@ -294,4 +298,77 @@ test("With ADMIN_TOKEN set, /metrics needs it", async (t) => {
   const allowed = await fetch(`${baseUrl}/metrics`, { headers: { Authorization: "Bearer admin-secret" } });
   assert.equal(allowed.status, 200);
   assert.match(allowed.headers.get("content-type") ?? "", /^text\/plain; version=0\.0\.4/);
+});
+
+// ---- Liveness and readiness -----------------------------------------------------------------
+
+/** The app on a database that can be switched off and on, like a database server going away. */
+async function startSwitchableServer(t: TestContext, { activity }: { activity?: ActivityStore } = {}) {
+  const sqlite = openTaskDatabase(":memory:");
+  const real = useSqliteDatabase(sqlite);
+  const state = { down: false };
+  const database: TaskDatabase = {
+    ...real,
+    query: (sql, values) => state.down ? Promise.reject(new Error("connect ECONNREFUSED")) : real.query(sql, values),
+  };
+  const server = createTaskServer(database, undefined, false, { activity, maxJobDelaySeconds: 300 });
+  t.after(async () => {
+    server.closeTaskSockets();
+    await new Promise((resolve) => server.close(resolve));
+    sqlite.close();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  return { sqlite, state, baseUrl: `http://127.0.0.1:${port}` };
+}
+
+test("/readyz answers 503 while the database is down and 200 again when it is back; /healthz stays 200", async (t) => {
+  const { state, baseUrl } = await startSwitchableServer(t);
+  const ready = async () => { const response = await fetch(`${baseUrl}/readyz`); return { status: response.status, body: await response.json() }; };
+  const health = async () => (await fetch(`${baseUrl}/healthz`)).status;
+
+  let answer = await ready();
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.status, "ready");
+  assert.equal(answer.body.checks.database.ok, true);
+  assert.equal(await health(), 200);
+
+  state.down = true;
+  answer = await ready();
+  assert.equal(answer.status, 503);
+  assert.equal(answer.body.status, "not_ready");
+  assert.deepEqual([answer.body.checks.database.ok, answer.body.checks.database.reason], [false, "error"]);
+  assert.ok(!JSON.stringify(answer.body).includes("ECONNREFUSED"), "no error text in the answer");
+  assert.equal(await health(), 200, "liveness does not depend on the database");
+
+  state.down = false;
+  answer = await ready();
+  assert.equal(answer.status, 200, "ready again as soon as the database is back");
+  assert.equal(answer.body.status, "ready");
+  assert.equal(await health(), 200);
+});
+
+test("MongoDB down or a worker behind makes /readyz degraded, but still 200", async (t) => {
+  const store = createMemoryActivityStore();
+  let mongoUp = true;
+  store.ping = async () => { if (!mongoUp) throw new Error("MongoServerSelectionError"); };
+  const { sqlite, baseUrl } = await startSwitchableServer(t, { activity: store });
+  const ready = async () => { const response = await fetch(`${baseUrl}/readyz`); return { status: response.status, body: await response.json() }; };
+
+  mongoUp = false;
+  let answer = await ready();
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.status, "degraded");
+  assert.equal(answer.body.checks.activity_feed.ok, false);
+  mongoUp = true;
+
+  // A reminder that was due 20 minutes ago and is still waiting: the worker is not draining.
+  sqlite.prepare("INSERT INTO users (email, password_hash) VALUES ('a@example.com', 'x')").run();
+  sqlite.prepare("INSERT INTO tasks (user_id, title, remind_at) VALUES (1, 'Late', ?)").run(new Date(Date.now() - 20 * 60_000).toISOString());
+  answer = await ready();
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.status, "degraded");
+  assert.equal(answer.body.checks.worker.reason, "behind");
+  assert.ok(answer.body.checks.worker.oldest_due_seconds >= 20 * 60 - 5);
 });

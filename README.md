@@ -47,9 +47,10 @@ The image uses Node.js 24 on Debian slim and runs as the unprivileged `node` use
 | `TRUST_PROXY_HOPS` | How many proxies in front of the app add to `X-Forwarded-For`, so the login limit and the API's per-address rate limit see real addresses (Render: `3`). `0` (the default) ignores the header. See [For developers](#for-developers). |
 | `ADMIN_TOKEN` | The bearer token for `GET /admin/errors`, the stored error log. Unset: that endpoint does not exist. On Render the Blueprint generates it. See [Errors](#errors-a-clean-500-and-a-table-that-remembers). |
 | `LOG_LEVEL` | The lowest log level written: `debug`, `info` (default), `warn`, `error` or `silent`. See [Logs](#logs-one-json-object-per-line). |
+| `READY_MAX_JOB_DELAY_SECONDS` | How long a due job may wait before `/readyz` reports the worker as `behind` (default `300`). |
 | `MODEL_CACHE_DIR` | Folder for the downloaded search model. Defaults to `~/.cache/task-tracker-models`, outside the repository. |
 
-`GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
+`GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests. `GET /readyz` also checks the databases and the worker, and answers `503` when the task database is down; see [Liveness and readiness](#liveness-and-readiness-healthz-and-readyz).
 
 ## Deploy to Render
 
@@ -151,6 +152,9 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | `GET` | `/api-keys` | Open the API keys page, or redirect to sign-in. |
 | Various | `/api/keys`, `/api/v1/...` | The public API and its keys. See [For developers](#for-developers). |
 | `GET` | `/healthz` | Check whether the server is responding. Returns `200` without a session. |
+| `GET` | `/readyz` | Check whether the server can do its work: the task database, MongoDB when configured, and the worker's backlog. `200` (`ready` or `degraded`) or `503` (`not_ready`). |
+| `GET` | `/metrics` | Counters, latency histograms and queue sizes in Prometheus text format. Needs `ADMIN_TOKEN` as a bearer token when it is set. |
+| `GET` | `/admin/errors` | Stored errors, newest first. Needs `ADMIN_TOKEN` as a bearer token; `404` when it is not set. |
 | `GET` | `/ws` | Open a WebSocket with a valid session. Returns `101` on upgrade, `401` without a session, or `426` for a plain HTTP request. |
 | `POST` | `/auth/signup` | Create an account. Returns `201` with public account fields. |
 | `POST` | `/auth/login` | Sign in. Returns `200` with the account and sets a session cookie. |
@@ -931,6 +935,48 @@ sum(rate(http_requests_total{status="5xx"}[5m])) / sum(rate(http_requests_total[
 # task list cache hit rate
 rate(tracker_task_list_cache_total{result="hit"}[5m]) / ignoring(result) sum(rate(tracker_task_list_cache_total[5m]))
 ```
+
+### Liveness and readiness: /healthz and /readyz
+
+Two questions, two endpoints, because what an orchestrator does about each answer is different:
+
+| | `GET /healthz`: liveness | `GET /readyz`: readiness |
+| --- | --- | --- |
+| Asks | Is this process alive and answering HTTP? | Can this instance do its job right now? |
+| Checks | Nothing: if the code runs, it answers `200 {"ok":true}`. | The task database (a trivial query), MongoDB when configured (a ping), and whether the worker is keeping up. Each check gets at most 1 second, all at once. |
+| When it fails, an orchestrator… | **restarts** the process (Kubernetes' liveness probe). A hung event loop or a crashed process is fixed by a restart. | **stops sending it traffic** until it passes again, and does not restart it (Kubernetes' readiness probe, a load balancer's health check). During a deploy, a new instance only gets traffic once it is ready. |
+
+`/readyz` answers like this ([`readiness.ts`](readiness.ts)):
+
+```json
+{"status":"degraded","checks":{
+  "database":{"ok":true,"essential":true,"ms":3},
+  "worker":{"ok":true,"essential":false,"ms":3,"oldest_due_seconds":0},
+  "activity_feed":{"ok":false,"essential":false,"reason":"error","ms":1015}}}
+```
+
+- **`ready`, 200:** every check passed.
+- **`degraded`, 200:** something non-essential is down. Traffic should still come here, because sending it elsewhere would not help.
+- **`not_ready`, 503:** something essential is down.
+
+**What is essential.** Only the task database. Without it no task request can succeed, so another instance (or a "try again" page) is better than this one. MongoDB is not: only the activity feed needs it, and task writes keep working, queuing their events in the outbox. A worker that is behind (a due job or outbox event waiting more than `READY_MAX_JOB_DELAY_SECONDS`, default 300) is not either: taking the API out of rotation would not make the worker catch up. Both are reported, so `/readyz` still says which part is unwell, and the [alerts](#alerting-what-would-wake-someone-up) watch them.
+
+**Why the two must not be swapped:**
+- **A database check on the liveness probe** turns a database outage into a restart loop. Every instance fails the check at once, the orchestrator kills them all, they come back, fail again, and are killed again. The app cannot answer anything, not even "we are having trouble", and the database gets a storm of new connections from every restart the moment it recovers.
+- **A dumb check on the readiness probe** sends traffic to instances that cannot serve it: during a deploy, before the new instance has reached its database, and during an outage, where every request becomes a 500 instead of the load balancer routing around the broken instance.
+
+Seen on this machine with both databases in Docker, pausing each one in turn:
+
+| What was paused | `/healthz` | `/readyz` |
+| --- | --- | --- |
+| Nothing | 200 | 200 `ready` |
+| MongoDB | 200 | 200 `degraded` (activity_feed failed after 1 s) |
+| PostgreSQL | 200 | **503** `not_ready` (database timed out after 1 s) |
+| PostgreSQL again unpaused | 200 | 200 `ready` |
+
+**On Render.** Render has one health check path, which it uses both to decide when a new deploy can take traffic and to notice a broken instance. The Blueprint keeps it on `/healthz`. With one free instance there is nowhere else to send traffic, so the useful part of readiness does not exist, and a Neon database waking up from its free-plan pause (a few seconds) should not count as the app being broken. With two or more instances, or on Kubernetes, `/readyz` would be the readiness probe and `/healthz` the liveness probe.
+
+**Nothing is cached, and no error text is shown.** An orchestrator calls these every few seconds, and a cached "ready" is exactly the wrong answer while the database is down. The answer says which check failed and why (`timeout`, `error`, `behind`), never the error's message, which can carry host names.
 
 ## Run the tests
 
