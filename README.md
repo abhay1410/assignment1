@@ -800,6 +800,26 @@ Throughput doubles at every load, and p99 roughly halves from 5 clients up, fall
 
 **What the time goes to now.** The same 250-client diagnostic run after the fix ([`diag-250-after-postgres.json`](load/results/diag-250-after-postgres.json)): in the same 25 seconds PostgreSQL handled three times as many requests (24,250 against 7,941), connections waiting on a row lock fell from 2.9 of 5 to 0.9, and each rate limit statement takes about half a millisecond. The pool is still full with 245 requests waiting, but now for a different reason: each request makes four short trips to the database one after another (address bucket, key lookup, key bucket, usage count), each its own commit, and PostgreSQL sees the connections idle between them for much of the time while Node gets round to the next one. That makes the next fix one to measure rather than guess, as before: fewer round trips per request (the key lookup, bucket and usage count in one statement), and only then a pool sized from that data.
 
+### One gentle run against Render
+
+The deployed app is on Render's free plan, so this is not a load test: 10 clients **sharing 5 requests a second** (`--rate 5`) for 15 seconds, about 75 requests per run, with the real limits (a burst of 10, then 1 a second per key). [`load/render-run.ts`](load/render-run.ts) does it: it asks for a key made on the live site's API keys page (typed at a hidden prompt, or read from `load/render-key.txt`, which git ignores, and never saved), checks it, waits 16 minutes so the service can spin down, then runs once "cold" and once warm right after.
+
+```powershell
+node load/render-run.ts
+```
+
+| Run | First request | Req/s | p50 | p95 | p99 | Allowed | 429s | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| After 16 minutes idle ([`render-cold.json`](load/results/render-cold.json)) | 509 ms | 4.9 | 292 ms | 660 ms | 1,058 ms | 23 | 52 | 0% |
+| Right after ([`render-warm.json`](load/results/render-warm.json)) | 309 ms | 4.9 | 122 ms | 217 ms | 301 ms | 18 | 57 | 0% |
+
+**What it shows.**
+
+- **The service did not spin down.** A real cold start on the free plan takes tens of seconds while the instance boots, and the first request took half a second. Something reached the service during the wait, so the "cold" run is really "after 16 minutes without load test traffic". (An earlier attempt was kept awake by the API keys page, which checks usage every 5 seconds; this time the cause is unknown.) A true cold-start number needs a run with no tab of the site open anywhere.
+- **The first 15 seconds after idle are still slower**: p50 292 ms against 122 ms warm, and p99 1,058 ms against 301 ms. The likely cause is the database rather than the app: Neon's free plan suspends the database after a few minutes without queries, so the first queries wait for it to resume and the pool's connections are opened again. The data here does not prove that; it would take the server's own timings (`LOAD_DIAGNOSTICS=1`) on Render.
+- **429s are most of the traffic, as designed.** About 70% of requests were refused: a burst of 10, then 1 a second for 15 seconds, is about 25 allowed out of 75. None of the 150 requests failed in any other way. One client's task create got through in each run, but its update and delete were refused, so each run left one "Load test task" in the account.
+- **Warm latency on Render (122 ms p50) is about 40 times the local 3 ms.** Every request crosses the internet to Render and then to Neon in another network, and the free instance has a fraction of a CPU. Those round trips, not the code, set Render's floor.
+
 ## Run the tests
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.

@@ -24,6 +24,8 @@ const { values: options } = parseArgs({
     label: { type: "string", default: "run" },
     warmup: { type: "string", default: "5" },
     seed: { type: "string", default: "20" },
+    // Total requests per second across all clients (0 = as fast as they can). For a remote server.
+    rate: { type: "string", default: "0" },
   },
 });
 
@@ -63,7 +65,13 @@ async function mintKey() {
 }
 
 const key = await mintKey();
+// The very first request also tells us about a cold start: on Render's free plan an idle service
+// sleeps, and the first request after that waits for it to boot.
+const probeStarted = performance.now();
 const probe = await call("GET", "/api/v1/tasks", { key });
+await probe.arrayBuffer();
+const firstRequestMs = Math.round(performance.now() - probeStarted);
+console.log(`First request: ${firstRequestMs} ms (${probe.status})`);
 const keyLimit = Number(probe.headers.get("x-ratelimit-limit"));
 if (probe.status !== 200) throw new Error(`The key does not work: ${probe.status}`);
 if (isLocal) {
@@ -126,6 +134,7 @@ async function runStage(connections: number, seconds: number) {
     timeout: 10,
     headers: { Authorization: `Bearer ${key}` },
     requests,
+    ...(Number(options.rate) > 0 ? { overallRate: Number(options.rate) } : {}),
   });
   // Every response, timed by autocannon from request sent to response complete.
   instance.on("response", (_client: unknown, statusCode: number, _bytes: number, responseTime: number) => {
@@ -190,6 +199,8 @@ await writeFile(file, JSON.stringify({
   target: isLocal ? "local" : "remote",
   at: new Date().toISOString(),
   keyBurstLimit: keyLimit,
+  firstRequestMs,
+  overallRate: Number(options.rate) || null,
   durationSeconds,
   stages: results,
 }, null, 2) + "\n");

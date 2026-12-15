@@ -2,3 +2,6 @@ node_modules/
 tasks.sqlite
 tasks.sqlite-*
 .env
+
+# The API key for the Render load run (load/render-run.ts); never committed
+load/render-key.txt
