@@ -13,3 +13,7 @@ services:
         value: "8000"
       - key: COOKIE_SECURE
         value: "1"
+      # GET /admin/errors needs this as a bearer token. Render makes a random value once; read it
+      # in the dashboard (Environment tab) when you need to look at the error table.
+      - key: ADMIN_TOKEN
+        generateValue: true

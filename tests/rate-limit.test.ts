@@ -7,6 +7,14 @@ import { chargeAddress, chargeApiKey, clientAddress, purgeRateLimitRows, rateLim
 import { startApiServer, testClock } from "./api-helpers.ts";
 import { createScratchPostgres } from "./scratch-postgres.ts";
 
+/** Error bodies name their request; check it is there, then compare the rest. */
+function withoutRequestId(body: Record<string, unknown>) {
+  assert.match(String(body.request_id), /^[0-9a-f-]{36}$/, "error body has a request_id");
+  const { request_id: _, ...rest } = body;
+  return rest;
+}
+
+
 const postgresUrl = process.env.TEST_DATABASE_URL;
 
 function limitHeaders(response: Response) {
@@ -46,7 +54,7 @@ test("A burst of 10 goes through, the 11th is 429 with Retry-After, and the buck
   }
   const refused = await withKey(key, "GET", "/api/v1/tasks");
   assert.deepEqual(limitHeaders(refused), { status: 429, limit: "10", remaining: "0", reset: "10", retryAfter: "1" });
-  assert.deepEqual(await refused.json(), {
+  assert.deepEqual(withoutRequestId(await refused.json()), {
     error: { type: "rate_limit_error", code: "rate_limited", message: "Too many requests with this API key. Try again in 1 s." },
   });
 

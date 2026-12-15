@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { TaskDatabase } from "./database.ts";
+import { logger } from "./log.ts";
 
 // ---- Token bucket rate limiting ----------------------------------------------------------
 // Picture a bucket that holds up to 10 tokens. Every API request takes one token out. Tokens
@@ -212,7 +213,7 @@ export async function runRateLimitJanitor(database: TaskDatabase, signal: AbortS
     try {
       await purgeRateLimitRows(database, Date.now());
     } catch (error) {
-      console.error("Could not purge old rate limit rows:", error instanceof Error ? error.message : error);
+      logger.error("Could not purge old rate limit rows", { error });
     }
     await sleep(everyMs, undefined, { signal }).catch(() => {});
   }

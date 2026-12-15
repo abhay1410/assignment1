@@ -1,10 +1,11 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { createReminderQueue } from "./reminder-queue.ts";
+import { logger } from "./log.ts";
 
 type ReminderQueue = ReturnType<typeof createReminderQueue>;
-type WorkerLog = Pick<Console, "info" | "error">;
+type WorkerLog = Pick<typeof logger, "info" | "error">;
 
-export async function processNextReminder(queue: ReminderQueue, log: WorkerLog = console) {
+export async function processNextReminder(queue: ReminderQueue, log: WorkerLog = logger) {
   const claim = await queue.claim();
   if (!claim) return false;
 
@@ -14,26 +15,26 @@ export async function processNextReminder(queue: ReminderQueue, log: WorkerLog =
   } catch (error) {
     const failure = await queue.fail(claim, error);
     if (failure?.retryAt) {
-      log.error(`Reminder job ${claim.id} failed on attempt ${failure.attempts}. Retry at ${failure.retryAt}.`);
+      log.error("Reminder delivery failed; will retry", { job_id: claim.id, task_id: claim.taskId, attempts: failure.attempts, retry_at: failure.retryAt, error });
     } else if (failure) {
-      log.error(`Reminder job ${claim.id} is dead after ${failure.attempts} failed attempts.`);
+      log.error("Reminder job is dead after its last attempt", { job_id: claim.id, task_id: claim.taskId, attempts: failure.attempts, error });
     } else {
-      log.error(`Reminder job ${claim.id} could not record a delivery failure.`);
+      log.error("Could not record a reminder delivery failure", { job_id: claim.id, error });
     }
     return true;
   }
 
-  if (delivered) log.info(`Delivered reminder job ${claim.id} for task ${claim.taskId}.`);
+  if (delivered) log.info("Delivered a reminder", { job_id: claim.id, task_id: claim.taskId });
   await queue.complete(claim);
   return true;
 }
 
-export async function runReminderWorker(queue: ReminderQueue, signal: AbortSignal, log: WorkerLog = console) {
+export async function runReminderWorker(queue: ReminderQueue, signal: AbortSignal, log: WorkerLog = logger) {
   while (!signal.aborted) {
     try {
       if (await processNextReminder(queue, log)) continue;
     } catch (error) {
-      log.error("Could not process the reminder queue.", error);
+      log.error("Could not process the reminder queue", { error });
     }
     try {
       await delay(1_000, undefined, { signal });

@@ -1,5 +1,6 @@
 import { MongoClient } from "mongodb";
 import { createMongoActivityStore, ensureActivityIndexes, type ActivityDocument } from "./activity.ts";
+import { logger } from "./log.ts";
 
 /** Database name from the URL path (mongodb+srv://.../tracker), or "tracker" when the URL has none. */
 function databaseName(url: string) {
@@ -24,7 +25,7 @@ export function openConfiguredActivityStore(url = process.env.MONGODB_URL?.trim(
   const client = new MongoClient(url, { serverSelectionTimeoutMS: 5_000, socketTimeoutMS: 10_000, appName: "task-tracker" });
   const database = client.db(databaseName(url));
   ensureActivityIndexes(database.collection<ActivityDocument>("activity")).catch((error) => {
-    console.error("Could not create the activity indexes. They will be created on the next start.", error instanceof Error ? error.message : error);
+    logger.error("Could not create the activity indexes. They will be created on the next start", { error });
   });
   return {
     store: createMongoActivityStore(database),

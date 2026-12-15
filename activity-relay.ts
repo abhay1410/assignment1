@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { activityRetentionSeconds, withinTimeout, type ActivityInput, type ActivityStore } from "./activity.ts";
 import type { TaskDatabase } from "./database.ts";
+import { logger } from "./log.ts";
 
 // ---- The relay: outbox rows → MongoDB ---------------------------------------------
 // Same steps as the Day 7 reminder queue:
@@ -95,7 +96,7 @@ export function createOutboxQueue(database: TaskDatabase, now = Date.now) {
 }
 
 type OutboxQueue = ReturnType<typeof createOutboxQueue>;
-type WorkerLog = Pick<Console, "info" | "error">;
+type WorkerLog = Pick<typeof logger, "info" | "error">;
 
 /**
  * A copy that has not finished by now counts as failed. Without this, a network that silently
@@ -105,18 +106,17 @@ type WorkerLog = Pick<Console, "info" | "error">;
 export const copyTimeoutMs = 15_000;
 
 /** Copies one outbox row to the store. Returns false when nothing is waiting. */
-export async function relayNextActivity(queue: OutboxQueue, store: ActivityStore, log: WorkerLog = console, timeoutMs = copyTimeoutMs) {
+export async function relayNextActivity(queue: OutboxQueue, store: ActivityStore, log: WorkerLog = logger, timeoutMs = copyTimeoutMs) {
   const claim = await queue.claim();
   if (!claim) return false;
   try {
     const stored = await withinTimeout(store.record(claim.event, { at: claim.at, outboxId: claim.id }), timeoutMs);
-    if (!stored) log.info(`Activity event ${claim.id} was already in MongoDB; marking it done.`);
+    if (!stored) log.info("Activity event was already in MongoDB; marking it done", { outbox_id: claim.id });
     await queue.complete(claim);
   } catch (error) {
     const failure = await queue.fail(claim, error);
     if (failure) {
-      log.error(`Could not copy activity event ${claim.id} to MongoDB (${error instanceof Error ? error.message : error}). ` +
-        `Attempt ${failure.attempts}; retry at ${failure.retryAt}.`);
+      log.error("Could not copy an activity event to MongoDB; will retry", { outbox_id: claim.id, attempts: failure.attempts, retry_at: failure.retryAt, error });
     }
   }
   return true;
@@ -126,22 +126,22 @@ const purgeEveryMs = 60 * 60_000;
 /** How long to wait when the outbox is empty. Short, so the feed updates soon after a change. */
 const idleWaitMs = 500;
 
-export async function runActivityRelay(queue: OutboxQueue, store: ActivityStore, signal: AbortSignal, log: WorkerLog = console) {
+export async function runActivityRelay(queue: OutboxQueue, store: ActivityStore, signal: AbortSignal, log: WorkerLog = logger) {
   let lastPurge = -Infinity;
   while (!signal.aborted) {
     if (performance.now() - lastPurge >= purgeEveryMs) {
       lastPurge = performance.now();
       try {
         const purged = await queue.purge();
-        if (purged > 0) log.info(`Removed ${purged} old activity outbox ${purged === 1 ? "row" : "rows"}.`);
+        if (purged > 0) log.info("Removed old activity outbox rows", { rows: purged });
       } catch (error) {
-        log.error("Could not clean up the activity outbox.", error);
+        log.error("Could not clean up the activity outbox", { error });
       }
     }
     try {
       if (await relayNextActivity(queue, store, log)) continue;
     } catch (error) {
-      log.error("Could not read the activity outbox.", error);
+      log.error("Could not read the activity outbox", { error });
     }
     try {
       await delay(idleWaitMs, undefined, { signal });

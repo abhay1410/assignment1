@@ -8,6 +8,67 @@ A web app and REST API for saving and managing personal tasks. The TypeScript an
 
 Render’s Free plan can take about a minute to wake after 15 minutes without traffic. With hosted PostgreSQL configured, the database stores accounts and tasks independently of the Render container, so they survive its redeploys and restarts. [Render Free plan limits](https://render.com/docs/free#free-web-services)
 
+## Architecture
+
+A task tracker for people (browser, session cookie) and programs (API key), built over 13 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
+
+```mermaid
+flowchart LR
+  B[Browser<br/>session cookie] -->|HTTPS + WebSocket| R
+  P[Program<br/>API key] -->|HTTPS /api/v1| R
+  R[Render proxy<br/>TLS, X-Forwarded-For] --> API
+
+  subgraph SVC["One Render free instance (render-service.ts runs both)"]
+    API["API process (server.ts)<br/>request id + JSON log line<br/>rate limits, auth, scopes<br/>routes, WebSocket fan-out<br/>in memory: list cache, metrics"]
+    W["Worker process (worker.ts)<br/>reminders, embeddings<br/>outbox relay, janitors"]
+  end
+
+  API -->|tasks, sessions, keys, buckets,<br/>jobs + outbox in the same transaction| PG[("PostgreSQL (Neon)<br/>+ pgvector")]
+  W -->|claim jobs and outbox rows<br/>FOR UPDATE SKIP LOCKED| PG
+  W -->|copy events, idempotent _id| M[("MongoDB (Atlas)<br/>activity feed")]
+  API -->|read the feed| M
+  API -->|Smart Add| G[Groq LLM]
+```
+
+**One request, end to end.** The Render proxy terminates TLS and adds `X-Forwarded-For`. The API gives the request an id (the caller's `X-Request-Id`, or a new one) and starts timing it. For `/api/v1` it charges the caller's address and then the key's token bucket, each one atomic `UPDATE` in PostgreSQL (Day 12's fix). It looks up the key by its SHA-256 hash, or the session cookie by its hash, and checks the scope. The route does its work: a task write commits the task, its activity event (outbox) and any reminder or embedding job in **one transaction**; a list read goes through the per-user cache. After the commit, the change is pushed to that user's open WebSockets. The answer carries `X-Request-Id`; the request leaves one JSON log line and lands in the `/metrics` counters and histogram; an unhandled error becomes a clean 500 with the id, and a row in `error_events`.
+
+**Data stores, and why each exists**
+
+| Store | Holds | Why this one |
+| --- | --- | --- |
+| **PostgreSQL** (Neon; SQLite locally and in most tests) | Users, sessions, tasks and their vectors (pgvector), API keys and usage, rate limit buckets, the `jobs` queue, the activity outbox, `error_events` | The source of truth. Transactions are what make "task + event + job, all or nothing" possible, so the queue and the outbox live here, next to the data they describe. `FOR UPDATE SKIP LOCKED` makes it a safe work queue for several workers. pgvector ranks search results inside the database instead of loading every vector. Rate limits live here so they survive restarts and are shared by every instance. |
+| **MongoDB** (Atlas) | The activity feed: one document per change, with a snapshot of the task | An append-only, per-user history that is read newest first and expires by itself (TTL index), with documents whose shape varies by event. It is not trusted with anything the app cannot lose: the outbox in PostgreSQL is the record until the copy is done. |
+| **In memory** (each API process) | The task list cache (30 s, per user), Smart Add drafts, WebSocket connections and their sequence numbers, the login attempt limiter, `/metrics` counters | Things that are cheap to lose: a restart only means a cache miss, a reconnect, or a counter starting at 0. All of it is per process, which is exactly what has to change with a second instance (below). |
+| **The model in each process** | The embedding model (a 23 MB download; with it loaded in both processes the container used about 350 MB) | The API embeds search text and the worker embeds tasks, locally, with no paid API and no data leaving the service. |
+
+**Background processes, and what happens when each dies**
+
+| Process | Does | When it dies |
+| --- | --- | --- |
+| **Reminder worker** (in `worker.ts`) | Claims due `task_reminder` jobs, writes the notification, marks them done; 5 attempts with backoff, then `dead` | Reminders wait in `jobs`, nothing is lost. A job claimed mid-crash is taken again after its 60 s claim expires, and the `deliveries` row stops a double notification. The API does not notice; `tracker_jobs_oldest_due_seconds` and `/readyz` (`worker: behind`) do, and alert 3 pages after 10 minutes. |
+| **Embedding worker** | Turns new or edited tasks into vectors | New tasks are left out of search, which says how many (`not_embedded`); nothing else is affected. Dead jobs are retried every 15 minutes, so no task stays unsearchable for good. |
+| **Outbox relay** | Copies outbox rows to MongoDB, never gives up on one | The feed stops updating; events queue in PostgreSQL for up to 30 days and arrive late, each exactly once, at the time of the change. |
+| **Janitors** | Delete old rate limit rows, usage days, outbox rows and errors | Tables grow slowly. Nothing breaks for weeks. |
+| **WebSocket fan-out** (inside the API) | Pushes each committed change to the user's other tabs | If the API restarts, sockets drop; the page reconnects with backoff (1 s, doubling to 30 s) and reloads the list, so it catches up. A missed event is detected by its sequence number and also reloads. |
+| **The whole worker process** | All of the above | [`render-service.ts`](render-service.ts) treats either process exiting as fatal and stops the service, so Render restarts both. A crash is loud. A worker that **hangs** without exiting is the quiet case, which is why the backlog age is measured. |
+
+**Top three failure modes, and what the system does**
+
+1. **The task database is down or slow** (Neon outage, free-plan pause, pool exhausted). Everything that matters stops, including sign-in, since sessions live there too. What happens: requests fail fast with a clean 500 and a request id (the pool gives up after 10 s), `/readyz` says 503 `not_ready` within a second, `/metrics` says `tracker_database_up 0`, and no partial writes exist (every write is one transaction). The worker's loops log errors and keep polling, so they resume by themselves. Alert 2 pages. Day 12 showed the subtler version: one hot row made the pool queue up, fixed with atomic updates.
+2. **The worker stops doing its work** (crash, hang, or the model failing to load). The API looks perfectly healthy while reminders go late and the feed freezes. The load run showed how fast it builds: about 200 waiting outbox events a second at 1,400 requests a second. What happens: all work is durable in PostgreSQL and claimed with expiring claims, so nothing is lost and a restart catches up in order. The backlog age is a metric, `/readyz` reports `behind`, and alert 3 pages.
+3. **The free instance itself:** it sleeps after 15 minutes idle (a cold start takes tens of seconds, and reminders due while asleep fire late), it has a fraction of a CPU, and the two processes hold the model twice, about 350 MB of 512 MB. A memory spike can get the whole service killed. What happens: Render restarts it and the durable queues mean nothing is lost, only late. Nothing in the code can fix this; it is the first thing to change.
+
+MongoDB being down is deliberately not on the list: task writes never touch it, the feed answers 503 after 5 seconds, `/readyz` says `degraded` but keeps serving, and the outbox holds the events until it is back.
+
+**What I would change first at 10x traffic**
+
+1. **Move off the single free instance:** the API as its own always-on service with two or more instances, and the worker as a separate background worker. This comes first because it is the actual limit, measured: the code served 1,400 requests a second on a laptop, while Render's free instance gave a warm p50 of 122 ms at 5 requests a second, sleeps, and shares 512 MB between two copies of the model. Every other improvement is capped by it. It also removes failure mode 3, and it means a worker crash or a busy embedding batch can no longer take the API down with it.
+2. **Redis, because of item 1.** With two API instances, everything "in memory" above breaks in a specific way. A write on instance A leaves B's cache serving an old list for up to 30 s and never reaches sockets connected to B, and the login limiter counts per instance. Redis Pub/Sub carries each committed change to every instance (to fan out to its sockets and clear its cache), and a shared Redis cache and limiter replace the per-process ones.
+3. **Fewer database round trips per API request.** After Day 12's fix, each `/api/v1` request still makes four short trips one after another (address bucket, key lookup, key bucket, usage count). Measure first, then fold them into one statement, then size the pool from data. That raises what each instance can do, which only matters once item 1 lets the instances exist.
+4. **One copy of the embedding model:** a small embedding service, or a hosted embeddings API, instead of a copy in every process.
+
+The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [load testing](#load-testing), [observability](#observability).
+
 ## Run it locally
 
 Use Node.js 24 or newer. From the project directory, run:
@@ -45,9 +106,12 @@ The image uses Node.js 24 on Debian slim and runs as the unprivileged `node` use
 | `GROQ_API_KEY` | Optional key for Smart Add. Supply it at runtime. |
 | `MONGODB_URL` | MongoDB connection URL for the activity feed. Set it privately in Render; never commit it. The API and the worker both read it: the API queues events in the outbox, the worker copies them. Without it the feed is off. |
 | `TRUST_PROXY_HOPS` | How many proxies in front of the app add to `X-Forwarded-For`, so the login limit and the API's per-address rate limit see real addresses (Render: `3`). `0` (the default) ignores the header. See [For developers](#for-developers). |
+| `ADMIN_TOKEN` | The bearer token for `GET /admin/errors`, the stored error log. Unset: that endpoint does not exist. On Render the Blueprint generates it. See [Errors](#errors-a-clean-500-and-a-table-that-remembers). |
+| `LOG_LEVEL` | The lowest log level written: `debug`, `info` (default), `warn`, `error` or `silent`. See [Logs](#logs-one-json-object-per-line). |
+| `READY_MAX_JOB_DELAY_SECONDS` | How long a due job may wait before `/readyz` reports the worker as `behind` (default `300`). |
 | `MODEL_CACHE_DIR` | Folder for the downloaded search model. Defaults to `~/.cache/task-tracker-models`, outside the repository. |
 
-`GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests.
+`GET /healthz` returns `200` with `{"ok":true}` without a session. A host can call it to check that the server has started and can answer HTTP requests. `GET /readyz` also checks the databases and the worker, and answers `503` when the task database is down; see [Liveness and readiness](#liveness-and-readiness-healthz-and-readyz).
 
 ## Deploy to Render
 
@@ -57,7 +121,7 @@ Render is connected to the GitHub repository and uses **On Commit** for `main`. 
 
 ### Set up persistent storage
 
-Create a Neon Free PostgreSQL project and copy its TLS-enabled connection URL from the **Connect** dialog. In Render, open the tracker service’s **Environment** tab and add the URL as the `DATABASE_URL` secret. Apply it on the next deploy. The server creates its tables on first start and logs `Task database: PostgreSQL` when it is ready. [Connect to Neon](https://neon.com/docs/connect/connect-from-any-app) · [Render environment variables](https://render.com/docs/configure-environment-variables)
+Create a Neon Free PostgreSQL project and copy its TLS-enabled connection URL from the **Connect** dialog. In Render, open the tracker service’s **Environment** tab and add the URL as the `DATABASE_URL` secret. Apply it on the next deploy. The server creates its tables on first start and logs `"message":"Task API listening"` with `"database":"postgres"` when it is ready. [Connect to Neon](https://neon.com/docs/connect/connect-from-any-app) · [Render environment variables](https://render.com/docs/configure-environment-variables)
 
 The first switch from hosted SQLite starts with an empty PostgreSQL database. Create a live account after that deploy. Local development continues to use its own `tasks.sqlite` file by default.
 
@@ -149,6 +213,9 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | `GET` | `/api-keys` | Open the API keys page, or redirect to sign-in. |
 | Various | `/api/keys`, `/api/v1/...` | The public API and its keys. See [For developers](#for-developers). |
 | `GET` | `/healthz` | Check whether the server is responding. Returns `200` without a session. |
+| `GET` | `/readyz` | Check whether the server can do its work: the task database, MongoDB when configured, and the worker's backlog. `200` (`ready` or `degraded`) or `503` (`not_ready`). |
+| `GET` | `/metrics` | Counters, latency histograms and queue sizes in Prometheus text format. Needs `ADMIN_TOKEN` as a bearer token when it is set. |
+| `GET` | `/admin/errors` | Stored errors, newest first. Needs `ADMIN_TOKEN` as a bearer token; `404` when it is not set. |
 | `GET` | `/ws` | Open a WebSocket with a valid session. Returns `101` on upgrade, `401` without a session, or `426` for a plain HTTP request. |
 | `POST` | `/auth/signup` | Create an account. Returns `201` with public account fields. |
 | `POST` | `/auth/login` | Sign in. Returns `200` with the account and sets a session cookie. |
@@ -349,7 +416,7 @@ The API uses ordinary HTTP status codes. `2xx` means it worked, `4xx` means some
 {"error":{"type":"authentication_error","code":"api_key_revoked","message":"This API key has been revoked."}}
 ```
 
-`type` says which kind of error it is, `code` (when present) says exactly what happened and is safe to compare in code, and `message` is written for a person and may change. Each response also has a `Request-Id` header; include it when you report a problem.
+`type` says which kind of error it is, `code` (when present) says exactly what happened and is safe to compare in code, and `message` is written for a person and may change. Each response also has a `Request-Id` header (the same value as `X-Request-Id`), and every error body a `request_id`; include it when you report a problem.
 
 | Status | `type` | When |
 | --- | --- | --- |
@@ -559,7 +626,7 @@ npm start          # the API: queues events in the outbox
 npm run worker     # in a second terminal: copies them to MongoDB
 ```
 
-The server logs `Activity feed: MongoDB` and the worker logs `Activity relay: copying outbox events to MongoDB`. Without the worker, events wait in the outbox and the feed does not update. Without `MONGODB_URL` the server logs `Activity feed: off`, nothing is queued, and `GET /activity` answers `503`; everything else works as before. [`scripts/mongo-demo.ts`](scripts/mongo-demo.ts) shows documents and BSON types in a throwaway database.
+The server's `Task API listening` line says `"activity_feed":"mongodb"` and the worker's `Worker started` line says `"activity_relay":"mongodb"`. Without the worker, events wait in the outbox and the feed does not update. Without `MONGODB_URL` both say `off`, nothing is queued, and `GET /activity` answers `503`; everything else works as before. [`scripts/mongo-demo.ts`](scripts/mongo-demo.ts) shows documents and BSON types in a throwaway database.
 
 ```powershell
 curl.exe --cookie $cookies "$api/activity?limit=2"
@@ -654,7 +721,7 @@ The tasks themselves. A task belongs to a user, has jobs and notifications that 
 2. Under **Database Access**, add a database user with a generated password.
 3. Under **Network Access**, allow `0.0.0.0/0`. Render's Free plan has no fixed outbound IP address, so Atlas cannot list it. The strong password and TLS then protect the database.
 4. Choose **Connect → Drivers** and copy the `mongodb+srv://…` string. Add the database name before the `?`, for example `…mongodb.net/tracker?retryWrites=true&w=majority`.
-5. In Render, add it as the `MONGODB_URL` secret on the tracker service and redeploy. The log shows `Activity feed: MongoDB` from the API and `Activity relay: copying outbox events to MongoDB` from the worker, and the indexes are created on that first start.
+5. In Render, add it as the `MONGODB_URL` secret on the tracker service and redeploy. The log shows `"activity_feed":"mongodb"` from the API and `"activity_relay":"mongodb"` from the worker, and the indexes are created on that first start.
 
 ## Load testing
 
@@ -819,6 +886,230 @@ node load/render-run.ts
 - **The first 15 seconds after idle are still slower**: p50 292 ms against 122 ms warm, and p99 1,058 ms against 301 ms. The likely cause is the database rather than the app: Neon's free plan suspends the database after a few minutes without queries, so the first queries wait for it to resume and the pool's connections are opened again. The data here does not prove that; it would take the server's own timings (`LOAD_DIAGNOSTICS=1`) on Render.
 - **429s are most of the traffic, as designed.** About 70% of requests were refused: a burst of 10, then 1 a second for 15 seconds, is about 25 allowed out of 75. None of the 150 requests failed in any other way. One client's task create got through in each run, but its update and delete were refused, so each run left one "Load test task" in the account.
 - **Warm latency on Render (122 ms p50) is about 40 times the local 3 ms.** Every request crosses the internet to Render and then to Neon in another network, and the free instance has a fraction of a CPU. Those round trips, not the code, set Render's floor.
+
+## Observability
+
+What the running system says about itself: logs that can be searched by field, an id that ties a user's complaint to the exact request, and (below) metrics and health checks.
+
+### Logs: one JSON object per line
+
+Every process (the API, the worker, and the launcher that runs both on Render) writes its logs through [`log.ts`](log.ts), one JSON object per line on stdout:
+
+```json
+{"level":"info","time":"2026-12-15T12:35:55.806Z","message":"request","process":"server","request_id":"demo-123","method":"GET","route":"/tasks/:id","status":401,"duration_ms":0.4}
+```
+
+- **Every request gets one line when it ends**: `method`, `route`, `status`, `duration_ms`, and `user_id` and `key_id` once the caller is known. `route` is the route's name (`/tasks/:id`), not the raw path, so lines group by endpoint, and a path that matches no route is `unmatched`, so a bot trying random URLs cannot create endless names. A request whose client hung up first is marked `"aborted": true`.
+- **Every other line written while a request is being handled carries the same `request_id`** (and user and key) without being passed around: Node's `AsyncLocalStorage` follows the request through every `await`. An unhandled error's stack, for example, lands next to the request that hit it.
+- **The worker logs in the same shape**, with the job's id in fields (`"job_id":41,"task_id":7,"attempts":3,"retry_at":"…"`) instead of inside a sentence, so "everything that happened to job 41" is a filter, not a text search.
+- **Secrets never reach a line.** The logger replaces any field named like a credential (`password`, `cookie`, `authorization`, `token`, `api_key`, `session`, `body`) with `"[redacted]"`, and scrubs anything shaped like an API key (`tk_live_…`), a bearer token or a session cookie out of every message and error, stack included. Request bodies are never logged at all. That is done in the logger, not left to each call, so a careless `log.error("…", { request })` still cannot leak.
+- **Levels:** `debug`, `info`, `warn`, `error`; `LOG_LEVEL` picks the lowest one written (default `info`, `silent` for none). Under `node --test` the default is `silent`, so request lines do not bury the test report; the tests that check logging collect the lines themselves. Request lines for answers below 500 are `info`, so `LOG_LEVEL=warn` drops them and keeps failures. (The Day 12 load test numbers were measured before request logging existed; at 1,000+ requests a second, a line each is real work, so a load run should say which it used.)
+
+Why JSON lines rather than readable sentences: Render (or any log service) can then filter on `status >= 500` or `request_id = "…"`. The price is that raw logs are harder to read by eye in a terminal.
+
+### Request ids
+
+Every response has an `X-Request-Id` header. If the request brought its own (for example from a proxy or a client that wants to trace its calls), it is reused when it is plain text of at most 128 characters (letters, digits, `.`, `_`, `:`, `-`); anything else is replaced with a new UUID, so a header cannot inject text into logs. Every error body includes it too, in both error formats:
+
+```json
+{"error":"Sign in to continue.","request_id":"demo-123"}
+{"error":{"type":"authentication_error","code":"invalid_api_key","message":"The API key is not valid."},"request_id":"api-401"}
+```
+
+So a person who hits an error can hand over one string, and that string finds their exact request, and every line it caused, in the logs. (`/api/v1` responses also keep Day 11's `Request-Id` header, with the same value.)
+
+### Errors: a clean 500, and a table that remembers
+
+When a route throws something nobody handled, the caller gets a plain answer with no stack and no database text:
+
+```json
+{"error":{"type":"api_error","message":"Could not handle request"},"request_id":"boom-1"}
+```
+
+and the log gets the whole story under the same id: the error's name, message and stack, the route, the user and key.
+
+Logs alone do not answer "it broke yesterday", though. On Render's free plan the log view is a live stream with a short history, and finding one user's failure in it means scrolling. So errors are also kept in the database, in an `error_events` table ([`error-log.ts`](error-log.ts)):
+
+- **What goes in:** every line logged at `error` that carries an error. That covers an unhandled route error, a dependency that is down (the activity feed, search), a reminder or embedding job that died, and a worker loop that failed. The hook is in the logger, so a new `log.error("…", { error })` anywhere is stored without anyone remembering to. Rows come from lines the logger has already redacted, so the table holds nothing the logs would not.
+- **What a row has:** time, process, message, `request_id`, `user_id`, `key_id`, method, route, the error's name, message and stack, and any other fields of the line (`job_id`, `attempts`, …) as JSON.
+- **It cannot make an outage worse.** The insert runs after the request, never blocks it, and its own failure is only logged as a warning (warnings are not stored, so it cannot loop). At most 30 rows a minute per process are stored; past that, errors are only logged, and one row says how many were skipped. Without the cap, a bug that fails every request would add one database write per request to a database that may be the thing in trouble.
+- **It forgets.** The worker deletes rows older than 30 days, once an hour.
+
+**Looking:** `GET /admin/errors`, newest first, with `since`, `until`, `request_id`, `user_id` and `limit` (1 to 200, default 50). It needs `Authorization: Bearer <ADMIN_TOKEN>`. There are no admin accounts in this app, and one shared secret, compared in constant time, is the smallest thing that keeps stacks private. Without `ADMIN_TOKEN` the endpoint answers 404, as if it did not exist. On Render, the Blueprint has Render generate the token; it is on the service's **Environment** tab.
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:ADMIN_TOKEN" }
+Invoke-RestMethod "https://abhay1410-task-tracker.onrender.com/admin/errors?since=2026-12-14T00:00:00Z&user_id=2" -Headers $headers
+```
+
+**When to stop hand-rolling this and use Sentry** (or a similar service): about now, for anything with real users. This table does the minimum. Sentry would group the same bug into one issue with a count instead of 400 rows, show which release introduced it, alert on a new kind of error, capture browser errors (this captures none from the page), and keep the data off the database it is reporting on. The free tier covers a project this size. What this table has going for it is that it is small enough to read in full and has no third party seeing stacks and user ids. I would switch on the first of: a second person on call, a second service, or browser errors I could not explain.
+
+### Metrics: GET /metrics
+
+[`metrics.ts`](metrics.ts) answers `GET /metrics` in **Prometheus text format**. JSON would be easier to read by eye and to show on a page of my own, but Prometheus text is what Prometheus, Grafana Cloud, Datadog's agent and the OpenTelemetry collector all read with no adapter, and it has a type for each number (counter, gauge, histogram), so a tool knows a counter can be turned into a rate and a histogram into percentiles. A dashboard of my own could still parse it; a JSON format of my own would need an adapter for every tool. With `ADMIN_TOKEN` set (Render), the scraper sends it as a bearer token; without one (your own machine), `/metrics` is open.
+
+```
+http_requests_total{method="GET",route="/api/v1/tasks",status="2xx"} 1840
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="0.05"} 1795
+tracker_jobs{type="embed_task",status="dead"} 1
+tracker_jobs_oldest_due_seconds{type="task_reminder"} 0
+tracker_search_index_failed 1
+tracker_database_up 1
+```
+
+**Counted by the API process as requests happen** (they start at 0 when the process starts, which Prometheus expects of a counter):
+
+| Metric | What it is |
+| --- | --- |
+| `http_requests_total{method, route, status}` | Requests answered, by route name and status class (`2xx`, `4xx`, `5xx`). |
+| `http_request_duration_seconds{route}` | A latency **histogram** per route: how many requests took at most 5, 10, 25, 50, 100, 250, 500 and 1,000 ms, plus `+Inf`, a sum and a count. |
+| `tracker_task_list_cache_total{result}` | Task list reads answered by the cache (`hit`) or the database (`miss`). Hit rate = hit / (hit + miss). |
+| `tracker_db_pool_connections{state}` | PostgreSQL pool: `max`, `open`, `idle`, and queries `waiting` for a connection (the number Day 12's load test watched). |
+| `process_uptime_seconds`, `process_resident_memory_bytes` | Restarts show as uptime going back to 0; memory, against the free plan's 512 MB. |
+
+**Read from the databases when `/metrics` is asked**, the numbers that are specific to this system:
+
+| Metric | What it is |
+| --- | --- |
+| `tracker_jobs{type, status}` | Reminder and embedding jobs by status. Queue depth is `pending + running + failed`. |
+| `tracker_jobs_dead` | Jobs that used up their 5 attempts. Each one is a reminder that was never sent or a task search will never find. |
+| `tracker_jobs_oldest_due_seconds{type}` | How long the oldest job that should already have run has been waiting. 0 means the worker is keeping up. A queue can be long and healthy (many reminders next week); a due job waiting 10 minutes is not. |
+| `tracker_activity_outbox{status}`, `tracker_activity_outbox_oldest_due_seconds` | The outbox backlog, and how far the activity feed is behind. |
+| `tracker_search_tasks_not_embedded`, `tracker_search_index_failed` | Tasks search leaves out: all of them, and those it never will (no vector, no job still trying), the same test as search's own `index_failed`. |
+| `tracker_users`, `tracker_tasks`, `tracker_tasks_with_reminder`, `tracker_reminders_delivered`, `tracker_activity_events` | Totals. The activity count is MongoDB's estimate from collection metadata, absent if MongoDB did not answer. |
+| `tracker_error_events_24h` | Rows in the error table in the last 24 hours. |
+| `tracker_database_up` | 1 if the queries above worked. If the database does not answer within 2 seconds, `/metrics` still answers, with 0 here and the in-process numbers. |
+
+**Why a histogram and not an average.** An average of 40 ms can be every request at 40 ms, or 95% at 10 ms and 5% at 600 ms: the same number, and only one of them has users waiting. A p95 cannot be worked out from an average at all, because the average has thrown away the shape. Buckets keep the shape: "1,795 of 1,840 requests took 50 ms or less" is a fact anyone can check against a target, and a percentile can be estimated from them (`histogram_quantile(0.95, …)` in Prometheus), to within the width of the bucket it falls in. Buckets also add up across instances and time windows, which percentiles do not.
+
+**What it costs.** The in-process counters are a few map updates per request. The database numbers are about ten `COUNT(*)` queries per scrape, reused for 10 seconds, so a scraper asking every second still costs one round of queries every 10 seconds. At this size, counting rows is instant. With millions of tasks, `COUNT(*)` would be the first thing to replace: PostgreSQL's estimate (`pg_class.reltuples`) for the totals, and counters kept up to date by the worker for the queues.
+
+**Each process counts its own requests.** Only the API process answers HTTP, so request numbers are complete. The worker's progress shows through the database numbers (queues, oldest due, outbox), which is also what matters about it: not that it is running, but that work is not piling up.
+
+Useful queries once something scrapes it (Prometheus or Grafana Cloud):
+
+```promql
+# p95 latency of the public API over 5 minutes
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{route=~"/api/v1/.*"}[5m])))
+# share of 5xx answers
+sum(rate(http_requests_total{status="5xx"}[5m])) / sum(rate(http_requests_total[5m]))
+# task list cache hit rate
+rate(tracker_task_list_cache_total{result="hit"}[5m]) / ignoring(result) sum(rate(tracker_task_list_cache_total[5m]))
+```
+
+### Liveness and readiness: /healthz and /readyz
+
+Two questions, two endpoints, because what an orchestrator does about each answer is different:
+
+| | `GET /healthz`: liveness | `GET /readyz`: readiness |
+| --- | --- | --- |
+| Asks | Is this process alive and answering HTTP? | Can this instance do its job right now? |
+| Checks | Nothing: if the code runs, it answers `200 {"ok":true}`. | The task database (a trivial query), MongoDB when configured (a ping), and whether the worker is keeping up. Each check gets at most 1 second, all at once. |
+| When it fails, an orchestrator… | **restarts** the process (Kubernetes' liveness probe). A hung event loop or a crashed process is fixed by a restart. | **stops sending it traffic** until it passes again, and does not restart it (Kubernetes' readiness probe, a load balancer's health check). During a deploy, a new instance only gets traffic once it is ready. |
+
+`/readyz` answers like this ([`readiness.ts`](readiness.ts)):
+
+```json
+{"status":"degraded","checks":{
+  "database":{"ok":true,"essential":true,"ms":3},
+  "worker":{"ok":true,"essential":false,"ms":3,"oldest_due_seconds":0},
+  "activity_feed":{"ok":false,"essential":false,"reason":"error","ms":1015}}}
+```
+
+- **`ready`, 200:** every check passed.
+- **`degraded`, 200:** something non-essential is down. Traffic should still come here, because sending it elsewhere would not help.
+- **`not_ready`, 503:** something essential is down.
+
+**What is essential.** Only the task database. Without it no task request can succeed, so another instance (or a "try again" page) is better than this one. MongoDB is not: only the activity feed needs it, and task writes keep working, queuing their events in the outbox. A worker that is behind (a due job or outbox event waiting more than `READY_MAX_JOB_DELAY_SECONDS`, default 300) is not either: taking the API out of rotation would not make the worker catch up. Both are reported, so `/readyz` still says which part is unwell, and the [alerts](#alerting-what-would-wake-someone-up) watch them.
+
+**Why the two must not be swapped:**
+- **A database check on the liveness probe** turns a database outage into a restart loop. Every instance fails the check at once, the orchestrator kills them all, they come back, fail again, and are killed again. The app cannot answer anything, not even "we are having trouble", and the database gets a storm of new connections from every restart the moment it recovers.
+- **A dumb check on the readiness probe** sends traffic to instances that cannot serve it: during a deploy, before the new instance has reached its database, and during an outage, where every request becomes a 500 instead of the load balancer routing around the broken instance.
+
+Seen on this machine with both databases in Docker, pausing each one in turn:
+
+| What was paused | `/healthz` | `/readyz` |
+| --- | --- | --- |
+| Nothing | 200 | 200 `ready` |
+| MongoDB | 200 | 200 `degraded` (activity_feed failed after 1 s) |
+| PostgreSQL | 200 | **503** `not_ready` (database timed out after 1 s) |
+| PostgreSQL again unpaused | 200 | 200 `ready` |
+
+**On Render.** Render has one health check path, which it uses both to decide when a new deploy can take traffic and to notice a broken instance. The Blueprint keeps it on `/healthz`. With one free instance there is nowhere else to send traffic, so the useful part of readiness does not exist, and a Neon database waking up from its free-plan pause (a few seconds) should not count as the app being broken. With two or more instances, or on Kubernetes, `/readyz` would be the readiness probe and `/healthz` the liveness probe.
+
+**Nothing is cached, and no error text is shown.** An orchestrator calls these every few seconds, and a cached "ready" is exactly the wrong answer while the database is down. The answer says which check failed and why (`timeout`, `error`, `behind`), never the error's message, which can carry host names.
+
+### What the metrics showed under load
+
+The Day 12 baseline again (10 clients, 30 seconds, local, PostgreSQL and MongoDB in Docker), now with request logging on, then one read of `/metrics` ([`day13-metrics.txt`](load/results/day13-metrics.txt), [`day13-baseline-logging.json`](load/results/day13-baseline-logging.json)):
+
+- **Logging costs nothing measurable here:** 1,410 requests a second with p99 11.3 ms, against 1,372 and 11.3 ms on Day 12 without it. 49,542 log lines, every one valid JSON, and none containing the run's password, API key or session cookie (checked with `grep`).
+- **The server's own histogram** for `GET /api/v1/tasks`: 44,589 requests, 44,579 of them (99.98%) within 25 ms, all within 50 ms. The load generator measured a higher p99 (11.3 ms on its side covers the trip through the network stack and its own queueing); the server's buckets only see time inside the app.
+- **Cache hit rate:** 39,581 hits and 2,511 misses, 94%.
+- **The worker was not running**, and `/metrics` showed it: 7,438 activity events waiting in the outbox, the oldest for 38 seconds, and 32 embedding jobs waiting. At this load, a dead worker grows the outbox by about 200 events a second, while `/healthz` and every API request stay perfectly happy. That is the case the third alert below exists for.
+
+### Alerting: what would wake someone up
+
+Nothing scrapes `/metrics` in production yet, so this is the plan, written so it could be typed into Prometheus or Grafana Cloud as is. (One catch on Render's free plan: a scraper every 15 seconds would keep the service from ever going to sleep. One always-on free instance fits in the free hours, but it is a choice to make knowingly.)
+
+**Three signals that page a human,** because each means users are being failed right now and only a person can fix it:
+
+| # | Signal | Threshold | Why this number |
+| --- | --- | --- | --- |
+| 1 | **The API is failing:** share of 5xx answers, `sum(rate(http_requests_total{status="5xx"}[5m])) / sum(rate(http_requests_total[5m]))` | above 5% for 5 minutes, and at least 20 requests in that time | 5% is 10 times the SLO's error budget rate (below): the month's budget gone in 3 days. The minimum count stops one failed request out of three at 3 a.m. from paging. For scale: the load run above had 0 errors in 52,000 requests. |
+| 2 | **The service cannot serve:** an outside check of `GET /readyz` (or `tracker_database_up == 0`) | `not_ready` or no answer for 3 checks in a row, 1 minute apart | This is the task database being down, or the whole service being down, which no metric from inside can report. It has to be checked from outside, because a dead process exports nothing. Three in a row skips a Neon free database waking up (a few seconds). |
+| 3 | **Reminders are not going out:** `tracker_jobs_oldest_due_seconds{type="task_reminder"}` | above 600 (10 minutes) for 5 minutes | The worker polls every second, so a healthy value is 0, and it was 0 in every run here. A reminder is a promise with a time on it. The load run showed a stopped worker is invisible to every other signal: the API stays fast and `/healthz` stays 200, while the outbox grew by about 200 events a second. 10 minutes is late enough to skip a deploy or a restart, early enough that "remind me at 9" has not become "reminded at 10". |
+
+**Deliberately not paged on** (a ticket or the morning dashboard instead):
+
+- **4xx and 429s.** A 401 is a client with a bad key; a 429 is the rate limiter doing its job. In Day 12's run against Render, 70% of requests were 429s, exactly as designed. Paging on them would page on other people's bugs.
+- **Any single error, or `tracker_error_events_24h` above 0.** The error table is for the morning, not for 3 a.m. Alert 1 catches the case where errors add up to an outage.
+- **Dead jobs and `tracker_search_index_failed`.** Each is one task or reminder that needs a look, so a daily ticket. A rising count is a bug, not an emergency.
+- **MongoDB down / `/readyz` degraded.** Only the activity feed is affected, and the outbox keeps waiting events for up to 30 days, so nothing is lost unless it stays down that long. Ticket during working hours. (If it stays down for days, the outbox's age, `tracker_activity_outbox_oldest_due_seconds`, says so.)
+- **p99 latency, CPU and memory on their own.** A cold start on the free plan takes tens of seconds and is expected; a slow p99 that users feel shows up in the SLO's burn rate, and paging on CPU pages on a cause instead of a symptom.
+- **Cache hit rate.** At 94%, a drop costs database load, not correctness. A dashboard number.
+
+### SLO: one target, with an error budget
+
+**SLO:** in any 30 days, **99.5% of requests to `/api/v1/*` succeed** (any status but 5xx; a 429 counts as success, since the limiter answered as designed) **and 99% are answered within 500 ms**, as the server measures them (`http_request_duration_seconds`, bucket `le="0.5"`).
+
+- **Why 500 ms and not 300 ms.** The warm run against Render in Day 12 had a p99 of 301 ms, measured from a laptop across the internet. A 300 ms target would be failing on day one for reasons (the trip to Render and on to Neon) that no code change fixes. A target that is always red teaches people to ignore it. The server-side times will be lower than that client-side p99, so 500 ms leaves room for a slow query without calling the internet an outage.
+- **The error budget** is what is left: 0.5% of requests may fail. As time, it is 3.6 hours of total outage a month; as requests, at 10,000 API requests a day, it is 1,500 failed requests a month.
+- **Burn rate alerts** instead of "the SLO is broken": page when the last hour used 2% of the month's budget (14 times the steady rate, alert 1 above is roughly this), and open a ticket when the last 6 hours used 5%.
+- **When the budget is spent:** feature work stops and the next changes are about reliability (the cause of the failures, a test that would have caught it, a safer deploy), until the 30-day window has room again. That is the point of a budget: it turns "should we slow down?" from an argument into a number, and it also says when it is fine to take risks: while there is budget left.
+- **What it does not see:** a cold start. While Render boots the instance, the request waits at Render's proxy, before this process exists to time it. Only a check from outside (alert 2's probe, timing its own requests) would count those.
+
+### Finding one user's failure in the logs
+
+"Show me every 500 for user 2 in the last hour", answered from a real run: one request was made to fail with a temporary database trigger, then found three ways.
+
+From a log file (locally, `npm start > server.log`), in PowerShell:
+
+```powershell
+$since = (Get-Date).ToUniversalTime().AddHours(-1)
+Get-Content server.log | ConvertFrom-Json |
+  Where-Object { $_.message -eq 'request' -and $_.status -ge 500 -and $_.user_id -eq 2 -and [datetime]$_.time -ge $since } |
+  Select-Object time, request_id, method, route, status, duration_ms
+```
+
+```
+time                request_id                           method route  status duration_ms
+15-12-2026 13:01:14 acfde25c-1bb2-4510-99d1-36ac032f806a POST   /tasks    500        4.80
+```
+
+Then everything that request wrote, by its id:
+
+```powershell
+Get-Content server.log | ConvertFrom-Json | Where-Object { $_.request_id -eq 'acfde25c-1bb2-4510-99d1-36ac032f806a' }
+```
+
+which gives the request line and the `Unhandled error in a route` line with the stack (`simulated bug for title boom`). With `jq` the first query is `jq -c 'select(.message=="request" and .status>=500 and .user_id==2)' server.log`. On Render, the log search takes the same fields as text: `"user_id":2` and `"status":500`.
+
+And from the error table, which still has it after the logs have scrolled away:
+
+```powershell
+Invoke-RestMethod "$base/admin/errors?user_id=2&since=2026-12-15T12:00:00Z" -Headers @{ Authorization = "Bearer $env:ADMIN_TOKEN" }
+```
 
 ## Run the tests
 
