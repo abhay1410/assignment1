@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { z } from "zod";
 import { logger as rootLogger, requestContext, requestIdFrom, type Logger } from "./log.ts";
 import { errorRecorder, listErrors } from "./error-log.ts";
+import { createMetrics } from "./metrics.ts";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import { addressRateLimitPolicy, chargeAddress, chargeApiKey, clientAddress, rateLimitPolicy, type RateLimitPolicy } from "./rate-limit.ts";
 import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
@@ -331,6 +332,7 @@ export function createTaskServer(
   // This app's errors also go to its database's error_events table (error-log.ts).
   const log = baseLog.child({}, { ownSinks: true });
   const detachErrorLog = log.addErrorSink(errorRecorder(database, log));
+  const metrics = createMetrics({ database, activity, now });
   const accounts = createAccountStore(database);
   const apiKeys = createApiKeyStore(database, now, keyRateLimit);
   const loginRetryAfter = createLoginRateLimiter();
@@ -457,6 +459,12 @@ export function createTaskServer(
   // admin accounts in this app; a token is the smallest thing that keeps the stacks private.
   const adminTokenHash = adminToken ? createHash("sha256").update(adminToken).digest() : undefined;
 
+  function isAdmin(request: IncomingMessage) {
+    if (!adminTokenHash) return false;
+    const bearer = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
+    return timingSafeEqual(createHash("sha256").update(bearer).digest(), adminTokenHash);
+  }
+
   async function sendErrorLog(request: IncomingMessage, response: ServerResponse, target: string) {
     response.setHeader("Cache-Control", "no-store");
     if (!adminTokenHash) {
@@ -467,8 +475,7 @@ export function createTaskServer(
       sendMethodNotAllowed(response, "GET, HEAD");
       return;
     }
-    const bearer = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
-    if (!timingSafeEqual(createHash("sha256").update(bearer).digest(), adminTokenHash)) {
+    if (!isAdmin(request)) {
       response.setHeader("WWW-Authenticate", 'Bearer realm="tracker-admin"');
       sendJson(response, 401, { error: "Send the admin token: Authorization: Bearer <ADMIN_TOKEN>." });
       return;
@@ -511,6 +518,7 @@ export function createTaskServer(
     const route = routeOf((request.url ?? "").split("?", 1)[0]);
     response.once("close", () => requestContext.run(context, () => {
       const status = response.statusCode;
+      metrics.observeRequest(request.method ?? "OTHER", route, status, performance.now() - started);
       log[status >= 500 ? "error" : "info"]("request", {
         method: request.method, route, status, duration_ms: Math.round((performance.now() - started) * 10) / 10,
         ...(response.writableFinished ? {} : { aborted: true }),
@@ -539,6 +547,23 @@ export function createTaskServer(
           return;
         }
         sendJson(response, 200, { ok: true });
+        return;
+      }
+      if (path === "/metrics") {
+        response.setHeader("Cache-Control", "no-store");
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+        // Counts, not people or stacks, but still not for everyone: with ADMIN_TOKEN set (Render),
+        // the scraper sends it. Without one (your own machine), /metrics is open.
+        if (adminTokenHash && !isAdmin(request)) {
+          response.setHeader("WWW-Authenticate", 'Bearer realm="tracker-admin"');
+          sendJson(response, 401, { error: "Send the admin token: Authorization: Bearer <ADMIN_TOKEN>." });
+          return;
+        }
+        response.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+        response.end(request.method === "HEAD" ? undefined : await metrics.render());
         return;
       }
       if (path === "/admin/errors") {
@@ -860,6 +885,7 @@ export function createTaskServer(
           ? await listCache.read(parameters, load)
           : { tasks: await load(), cacheStatus: "MISS" };
         response.setHeader("X-Cache", cacheStatus);
+        if (listCache) metrics.observeCache(cacheStatus === "HIT");
         sendJson(response, 200, tasks);
         return;
       }

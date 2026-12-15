@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { routeOf } from "../app.ts";
 import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
 import { errorRecorder, errorsPerMinute, purgeErrorEvents } from "../error-log.ts";
+import { createMetrics, latencyBucketsMs, statusClass } from "../metrics.ts";
 import { createLogger, redact, requestIdFrom } from "../log.ts";
 import { startApiServer, testClock } from "./api-helpers.ts";
 
@@ -214,4 +215,83 @@ test("Errors older than 30 days are deleted", async () => {
   assert.equal(await purgeErrorEvents(database, now), 1);
   assert.deepEqual(sqlite.prepare("SELECT at FROM error_events").all().map((row) => row.at), ["2030-01-15T00:00:00.000Z"]);
   sqlite.close();
+});
+
+// ---- Metrics --------------------------------------------------------------------------------
+
+/** The value of one line of Prometheus text, by its exact name and labels. */
+function metric(text: string, series: string) {
+  const line = text.split("\n").find((candidate) => candidate.startsWith(series + " "));
+  return line === undefined ? undefined : Number(line.slice(series.length + 1));
+}
+
+test("GET /metrics counts requests by route and status class, after they happen", async (t) => {
+  const { baseUrl } = await startApiServer(t);
+  const read = async () => (await fetch(`${baseUrl}/metrics`)).text();
+  const series = 'http_requests_total{method="GET",route="/healthz",status="2xx"}';
+
+  const before = metric(await read(), series) ?? 0;
+  await fetch(`${baseUrl}/healthz`);
+  await fetch(`${baseUrl}/healthz`);
+  await fetch(`${baseUrl}/tasks/5`); // 401: no session
+  await settle();
+  const after = await read();
+  assert.equal(metric(after, series), before + 2);
+  assert.equal(metric(after, 'http_requests_total{method="GET",route="/tasks/:id",status="4xx"}'), 1);
+  assert.equal(metric(after, "tracker_database_up"), 1);
+});
+
+test("The latency histogram has cumulative buckets from 5 ms to 1 s, a +Inf bucket, a sum and a count", async () => {
+  const sqlite = openTaskDatabase(":memory:");
+  const metrics = createMetrics({ database: useSqliteDatabase(sqlite) });
+  for (const ms of [3, 7, 30, 30, 400, 2_500]) metrics.observeRequest("GET", "/tasks", 200, ms);
+  const text = await metrics.render();
+  const bucket = (le: string) => metric(text, `http_request_duration_seconds_bucket{route="/tasks",le="${le}"}`);
+  assert.deepEqual(latencyBucketsMs, [5, 10, 25, 50, 100, 250, 500, 1000]);
+  assert.deepEqual(["0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "+Inf"].map(bucket), [1, 2, 2, 4, 4, 4, 5, 5, 6]);
+  assert.equal(metric(text, 'http_request_duration_seconds_count{route="/tasks"}'), 6);
+  assert.equal(metric(text, 'http_request_duration_seconds_sum{route="/tasks"}'), 2.97);
+  assert.equal(statusClass(503), "5xx");
+  sqlite.close();
+});
+
+test("/metrics reads the system's own numbers: queues, dead and late jobs, outbox, search, cache, totals", async (t) => {
+  const { baseUrl, sqlite, signIn } = await startApiServer(t, Date.now);
+  const alice = signIn("alice@example.com");
+  await alice.call("POST", "/tasks", { title: "Water the plants", remind_at: "2020-01-01T09:00:00Z" });
+  await alice.call("POST", "/tasks", { title: "Never indexed" });
+  await alice.call("GET", "/tasks");
+  await alice.call("GET", "/tasks");
+  // One embedding job died: that task can never be found by search.
+  sqlite.prepare("UPDATE jobs SET status = 'dead' WHERE type = 'embed_task' AND task_id = (SELECT id FROM tasks WHERE title = 'Never indexed')").run();
+  const text = await (await fetch(`${baseUrl}/metrics`)).text();
+
+  assert.equal(metric(text, "tracker_users"), 1);
+  assert.equal(metric(text, "tracker_tasks"), 2);
+  assert.equal(metric(text, "tracker_tasks_with_reminder"), 1);
+  assert.equal(metric(text, 'tracker_jobs{type="task_reminder",status="pending"}'), 1);
+  assert.equal(metric(text, 'tracker_jobs{type="embed_task",status="dead"}'), 1);
+  assert.equal(metric(text, "tracker_jobs_dead"), 1);
+  assert.ok(metric(text, 'tracker_jobs_oldest_due_seconds{type="task_reminder"}')! > 365 * 86_400, "a reminder due in 2020 is very late");
+  assert.equal(metric(text, "tracker_search_tasks_not_embedded"), 2);
+  assert.equal(metric(text, "tracker_search_index_failed"), 1);
+  assert.equal(metric(text, 'tracker_task_list_cache_total{result="hit"}'), 1);
+  assert.equal(metric(text, 'tracker_task_list_cache_total{result="miss"}'), 1);
+});
+
+test("/metrics still answers when the database does not, with tracker_database_up 0", async () => {
+  const broken = { ...useSqliteDatabase(openTaskDatabase(":memory:")), query: async () => { throw new Error("connection refused"); } };
+  const metrics = createMetrics({ database: broken });
+  metrics.observeRequest("GET", "/healthz", 200, 1);
+  const text = await metrics.render();
+  assert.equal(metric(text, "tracker_database_up"), 0);
+  assert.equal(metric(text, 'http_requests_total{method="GET",route="/healthz",status="2xx"}'), 1);
+});
+
+test("With ADMIN_TOKEN set, /metrics needs it", async (t) => {
+  const { baseUrl } = await startApiServer(t, Date.now, undefined, { adminToken: "admin-secret" });
+  assert.equal((await fetch(`${baseUrl}/metrics`)).status, 401);
+  const allowed = await fetch(`${baseUrl}/metrics`, { headers: { Authorization: "Bearer admin-secret" } });
+  assert.equal(allowed.status, 200);
+  assert.match(allowed.headers.get("content-type") ?? "", /^text\/plain; version=0\.0\.4/);
 });

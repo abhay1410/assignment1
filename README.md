@@ -879,6 +879,59 @@ Invoke-RestMethod "https://abhay1410-task-tracker.onrender.com/admin/errors?sinc
 
 **When to stop hand-rolling this and use Sentry** (or a similar service): about now, for anything with real users. This table does the minimum. Sentry would group the same bug into one issue with a count instead of 400 rows, show which release introduced it, alert on a new kind of error, capture browser errors (this captures none from the page), and keep the data off the database it is reporting on. The free tier covers a project this size. What this table has going for it is that it is small enough to read in full and has no third party seeing stacks and user ids. I would switch on the first of: a second person on call, a second service, or browser errors I could not explain.
 
+### Metrics: GET /metrics
+
+[`metrics.ts`](metrics.ts) answers `GET /metrics` in **Prometheus text format**. JSON would be easier to read by eye and to show on a page of my own, but Prometheus text is what Prometheus, Grafana Cloud, Datadog's agent and the OpenTelemetry collector all read with no adapter, and it has a type for each number (counter, gauge, histogram), so a tool knows a counter can be turned into a rate and a histogram into percentiles. A dashboard of my own could still parse it; a JSON format of my own would need an adapter for every tool. With `ADMIN_TOKEN` set (Render), the scraper sends it as a bearer token; without one (your own machine), `/metrics` is open.
+
+```
+http_requests_total{method="GET",route="/api/v1/tasks",status="2xx"} 1840
+http_request_duration_seconds_bucket{route="/api/v1/tasks",le="0.05"} 1795
+tracker_jobs{type="embed_task",status="dead"} 1
+tracker_jobs_oldest_due_seconds{type="task_reminder"} 0
+tracker_search_index_failed 1
+tracker_database_up 1
+```
+
+**Counted by the API process as requests happen** (they start at 0 when the process starts, which Prometheus expects of a counter):
+
+| Metric | What it is |
+| --- | --- |
+| `http_requests_total{method, route, status}` | Requests answered, by route name and status class (`2xx`, `4xx`, `5xx`). |
+| `http_request_duration_seconds{route}` | A latency **histogram** per route: how many requests took at most 5, 10, 25, 50, 100, 250, 500 and 1,000 ms, plus `+Inf`, a sum and a count. |
+| `tracker_task_list_cache_total{result}` | Task list reads answered by the cache (`hit`) or the database (`miss`). Hit rate = hit / (hit + miss). |
+| `tracker_db_pool_connections{state}` | PostgreSQL pool: `max`, `open`, `idle`, and queries `waiting` for a connection (the number Day 12's load test watched). |
+| `process_uptime_seconds`, `process_resident_memory_bytes` | Restarts show as uptime going back to 0; memory, against the free plan's 512 MB. |
+
+**Read from the databases when `/metrics` is asked**, the numbers that are specific to this system:
+
+| Metric | What it is |
+| --- | --- |
+| `tracker_jobs{type, status}` | Reminder and embedding jobs by status. Queue depth is `pending + running + failed`. |
+| `tracker_jobs_dead` | Jobs that used up their 5 attempts. Each one is a reminder that was never sent or a task search will never find. |
+| `tracker_jobs_oldest_due_seconds{type}` | How long the oldest job that should already have run has been waiting. 0 means the worker is keeping up. A queue can be long and healthy (many reminders next week); a due job waiting 10 minutes is not. |
+| `tracker_activity_outbox{status}`, `tracker_activity_outbox_oldest_due_seconds` | The outbox backlog, and how far the activity feed is behind. |
+| `tracker_search_tasks_not_embedded`, `tracker_search_index_failed` | Tasks search leaves out: all of them, and those it never will (no vector, no job still trying), the same test as search's own `index_failed`. |
+| `tracker_users`, `tracker_tasks`, `tracker_tasks_with_reminder`, `tracker_reminders_delivered`, `tracker_activity_events` | Totals. The activity count is MongoDB's estimate from collection metadata, absent if MongoDB did not answer. |
+| `tracker_error_events_24h` | Rows in the error table in the last 24 hours. |
+| `tracker_database_up` | 1 if the queries above worked. If the database does not answer within 2 seconds, `/metrics` still answers, with 0 here and the in-process numbers. |
+
+**Why a histogram and not an average.** An average of 40 ms can be every request at 40 ms, or 95% at 10 ms and 5% at 600 ms: the same number, and only one of them has users waiting. A p95 cannot be worked out from an average at all, because the average has thrown away the shape. Buckets keep the shape: "1,795 of 1,840 requests took 50 ms or less" is a fact anyone can check against a target, and a percentile can be estimated from them (`histogram_quantile(0.95, …)` in Prometheus), to within the width of the bucket it falls in. Buckets also add up across instances and time windows, which percentiles do not.
+
+**What it costs.** The in-process counters are a few map updates per request. The database numbers are about ten `COUNT(*)` queries per scrape, reused for 10 seconds, so a scraper asking every second still costs one round of queries every 10 seconds. At this size, counting rows is instant. With millions of tasks, `COUNT(*)` would be the first thing to replace: PostgreSQL's estimate (`pg_class.reltuples`) for the totals, and counters kept up to date by the worker for the queues.
+
+**Each process counts its own requests.** Only the API process answers HTTP, so request numbers are complete. The worker's progress shows through the database numbers (queues, oldest due, outbox), which is also what matters about it: not that it is running, but that work is not piling up.
+
+Useful queries once something scrapes it (Prometheus or Grafana Cloud):
+
+```promql
+# p95 latency of the public API over 5 minutes
+histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{route=~"/api/v1/.*"}[5m])))
+# share of 5xx answers
+sum(rate(http_requests_total{status="5xx"}[5m])) / sum(rate(http_requests_total[5m]))
+# task list cache hit rate
+rate(tracker_task_list_cache_total{result="hit"}[5m]) / ignoring(result) sum(rate(tracker_task_list_cache_total[5m]))
+```
+
 ## Run the tests
 
 Run `npm test` from the project directory. The tests use temporary SQLite databases and simulated model replies. Semantic search tests use a fake, deterministic embedder in [`tests/fake-embedder.ts`](tests/fake-embedder.ts), so they never download the model. It maps words like "sink" and "plumber" to a shared dimension. To also run one test with the real model, set `$env:RUN_MODEL_TESTS = '1'` before `npm test`. Set `TEST_DATABASE_URL` to a disposable PostgreSQL database to also test that an account, its session, and its tasks survive an app restart, and that search ranks inside PostgreSQL with pgvector. The database needs the pgvector extension available, for example the `pgvector/pgvector:pg17` Docker image.
