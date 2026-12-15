@@ -4,6 +4,7 @@ import { addressRateLimitPolicy, rateLimitPolicyFromEnv, rateLimitPolicy } from 
 import { openConfiguredDatabase } from "./database-config.ts";
 import { createLocalEmbedder } from "./embeddings.ts";
 import { createGroqTaskParser } from "./smart-add.ts";
+import { logger } from "./log.ts";
 
 const database = await openConfiguredDatabase();
 // The activity feed's own database (MongoDB). Optional: without MONGODB_URL the feed is off.
@@ -30,12 +31,11 @@ if (process.env.LOAD_DIAGNOSTICS === "1") {
   setInterval(() => {
     const used = process.cpuUsage(cpu);
     cpu = process.cpuUsage();
-    console.info("diagnostics " + JSON.stringify({
-      at: new Date().toISOString(),
+    logger.info("diagnostics", {
       cpuPercent: Math.round((used.user + used.system) / 10_000),
       eventLoopDelayP99Ms: Math.round(loopDelay.percentile(99) / 1e5) / 10,
       pool: database.poolStats?.(),
-    }));
+    });
     loopDelay.reset();
   }, 1_000).unref();
 }
@@ -53,19 +53,19 @@ server.once("close", async () => {
   try {
     await database.close();
   } catch {
-    console.error("Could not close the task database.");
+    logger.error("Could not close the task database");
   }
   try {
     await activity?.close();
   } catch {
-    console.error("Could not close the activity database.");
+    logger.error("Could not close the activity database");
   }
 });
 
 const port = Number(process.env.PORT ?? 8000);
 const host = process.env.HOST ?? "127.0.0.1";
 server.listen(port, host, () => {
-  console.log(`Task database: ${database.dialect === "postgres" ? "PostgreSQL" : "SQLite"}`);
-  console.log(`Activity feed: ${activity ? "MongoDB" : "off (set MONGODB_URL to turn it on)"}`);
-  console.log(`Task API listening at http://${host}:${port}`);
+  logger.info("Task API listening", {
+    url: `http://${host}:${port}`, database: database.dialect, activity_feed: activity ? "mongodb" : "off (set MONGODB_URL to turn it on)",
+  });
 });

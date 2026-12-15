@@ -135,5 +135,7 @@ test("The session cookie works on /api/v1 too, and errors use the public format"
   await expectError(await alice.call("GET", "/api/v1/tasks/search?q=x"), 404, "not_found_error");
   await expectError(await alice.call("GET", "/api/v1/users"), 404, "not_found_error");
   // The UI's own routes keep their simple format.
-  assert.deepEqual(await (await alice.call("POST", "/tasks", { title: "" })).json(), { error: "Title must be non-empty text" });
+  const { request_id, ...uiError } = await (await alice.call("POST", "/tasks", { title: "" })).json();
+  assert.deepEqual(uiError, { error: "Title must be non-empty text" });
+  assert.match(request_id, /^[0-9a-f-]{36}$/);
 });

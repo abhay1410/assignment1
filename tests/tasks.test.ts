@@ -9,9 +9,18 @@ import { test, type TestContext } from "node:test";
 import { compare } from "bcryptjs";
 import { createLoginRateLimiter } from "../accounts.ts";
 import { createTaskServer } from "../app.ts";
+import { logger } from "../log.ts";
 import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
 import { createReminderQueue } from "../reminder-queue.ts";
 import type { TaskParser } from "../smart-add.ts";
+
+/** Error bodies name their request; check it is there, then compare the rest. */
+function withoutRequestId(body: Record<string, unknown>) {
+  assert.match(String(body.request_id), /^[0-9a-f-]{36}$/, "error body has a request_id");
+  const { request_id: _, ...rest } = body;
+  return rest;
+}
+
 
 async function startTestServer(t: TestContext, parseTask?: TaskParser, database = openTaskDatabase(":memory:"), secureCookies = false) {
   const server = createTaskServer(useSqliteDatabase(database), parseTask, secureCookies);
@@ -203,7 +212,7 @@ test("Login failures match, a fresh login rotates the session, and logout revoke
     const failure = await sendTask(loginUrl, "POST", input);
     assert.equal(failure.status, 401);
     assert.equal(failure.headers.get("set-cookie"), null);
-    assert.deepEqual(await failure.json(), { error: "Invalid email or password." });
+    assert.deepEqual(withoutRequestId(await failure.json()), { error: "Invalid email or password." });
   }
 
   const login = await sendTask(loginUrl, "POST", credentials);
@@ -336,7 +345,7 @@ test("Every task route rejects requests without a session", async (t) => {
     if (method === "HEAD") {
       assert.equal(await response.text(), "");
     } else {
-      assert.deepEqual(await response.json(), { error: "Sign in to continue." });
+      assert.deepEqual(withoutRequestId(await response.json()), { error: "Sign in to continue." });
     }
   }
 });
@@ -363,7 +372,7 @@ test("An account can list its own tasks and cannot read, replace, patch, or dele
 
   const absent = await request(`${tasksUrl}/${myTask.id + 1}`);
   assert.equal(absent.status, 404);
-  const notFound = await absent.json();
+  const notFound = withoutRequestId(await absent.json());
   for (const response of [
     await request(privateUrl),
     await send(privateUrl, "PUT", { title: "Attempted overwrite" }),
@@ -371,7 +380,7 @@ test("An account can list its own tasks and cannot read, replace, patch, or dele
     await request(privateUrl, { method: "DELETE" }),
   ]) {
     assert.equal(response.status, 404);
-    assert.deepEqual(await response.json(), notFound);
+    assert.deepEqual(withoutRequestId(await response.json()), notFound);
   }
   const otherList = await fetch(tasksUrl, { headers: { Cookie: other.cookie } });
   assert.equal(otherList.status, 200);
@@ -419,7 +428,7 @@ test("POST /tasks/parse rejects invalid AI output before a task can be saved", a
   const invalid = await send(parseUrl, "POST", { text: "bad reply" });
   assert.equal(invalid.status, 502);
   assert.equal(invalid.headers.get("smart-add-token"), null);
-  assert.deepEqual(await invalid.json(), { error: "The AI returned an invalid task." });
+  assert.deepEqual(withoutRequestId(await invalid.json()), { error: "The AI returned an invalid task." });
   assert.equal(count(), 0);
 
   const parsed = await send(parseUrl, "POST", { text: "Call the plumber about the kitchen sink leak" });
@@ -485,11 +494,12 @@ test("Smart Add returns timed suggestions and saves multiple tasks together", as
     BEFORE INSERT ON tasks WHEN NEW.title = 'Call the plumber'
     BEGIN SELECT RAISE(ABORT, 'Simulated write failure'); END
   `);
-  const logError = t.mock.method(console, "error", () => {});
+  const logError = t.mock.method(logger, "error", () => {});
   const body = { smartAddToken };
   const failed = await send(tasksUrl, "POST", body);
   assert.equal(failed.status, 500);
-  assert.equal(logError.mock.callCount(), 1);
+  // One line with the stack, plus the request's own line with status 500.
+  assert.equal(logError.mock.calls.filter((call) => call.arguments[0] === "Unhandled error in a route").length, 1);
   assert.equal(database.prepare("SELECT COUNT(*) AS total FROM tasks").get()?.total, 0);
   database.exec("DROP TRIGGER fail_second_task");
 
@@ -831,7 +841,7 @@ test("GET /tasks/{id} finds one task and returns 404 for a missing ID", async (t
 
   const missing = await request(`${tasksUrl}/${id + 1}`);
   assert.equal(missing.status, 404);
-  assert.deepEqual(await missing.json(), { error: "Task not found" });
+  assert.deepEqual(withoutRequestId(await missing.json()), { error: "Task not found" });
 });
 
 test("PUT /tasks/{id} saves changes and preserves the task's ID and creation time", async (t) => {
@@ -846,7 +856,7 @@ test("PUT /tasks/{id} saves changes and preserves the task's ID and creation tim
 
   const missing = await send(`${tasksUrl}/${id + 1}`, "PUT", update);
   assert.equal(missing.status, 404);
-  assert.deepEqual(await missing.json(), { error: "Task not found" });
+  assert.deepEqual(withoutRequestId(await missing.json()), { error: "Task not found" });
 });
 
 test("PATCH /tasks/{id} changes supplied fields and can clear the description", async (t) => {
@@ -880,7 +890,7 @@ test("PATCH /tasks/{id} changes supplied fields and can clear the description", 
 
   const missing = await send(`${tasksUrl}/${id + 1}`, "PATCH", { status: "done" });
   assert.equal(missing.status, 404);
-  assert.deepEqual(await missing.json(), { error: "Task not found" });
+  assert.deepEqual(withoutRequestId(await missing.json()), { error: "Task not found" });
 });
 
 test("DELETE /tasks/{id} removes only the requested task and returns an empty 204", async (t) => {
@@ -894,7 +904,7 @@ test("DELETE /tasks/{id} removes only the requested task and returns an empty 20
 
   const missing = await request(`${tasksUrl}/${id}`, { method: "DELETE" });
   assert.equal(missing.status, 404);
-  assert.deepEqual(await missing.json(), { error: "Task not found" });
+  assert.deepEqual(withoutRequestId(await missing.json()), { error: "Task not found" });
 });
 
 test("Task routes support HEAD and return 405 with Allow for unsupported methods", async (t) => {
@@ -912,15 +922,15 @@ test("Task routes support HEAD and return 405 with Allow for unsupported methods
   const collection = await request(tasksUrl, { method: "PUT" });
   assert.equal(collection.status, 405);
   assert.equal(collection.headers.get("allow"), "GET, HEAD, POST");
-  assert.deepEqual(await collection.json(), { error: "Method not allowed" });
+  assert.deepEqual(withoutRequestId(await collection.json()), { error: "Method not allowed" });
 
   const item = await request(taskUrl, { method: "POST" });
   assert.equal(item.status, 405);
   assert.equal(item.headers.get("allow"), "GET, HEAD, PUT, PATCH, DELETE");
-  assert.deepEqual(await item.json(), { error: "Method not allowed" });
+  assert.deepEqual(withoutRequestId(await item.json()), { error: "Method not allowed" });
 
   const unknown = await fetch(new URL("/unknown", tasksUrl), { method: "POST" });
   assert.equal(unknown.status, 404);
   assert.equal(unknown.headers.get("allow"), null);
-  assert.deepEqual(await unknown.json(), { error: "Route not found" });
+  assert.deepEqual(withoutRequestId(await unknown.json()), { error: "Route not found" });
 });

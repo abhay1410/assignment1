@@ -7,6 +7,7 @@ import type { DatabaseRow, SqlValue, TaskDatabase } from "./database.ts";
 import { postgresEmbeddingBackfill, postgresEmbeddingSchema } from "./embedding-schema.ts";
 import { embeddingDimensions } from "./embeddings.ts";
 import { postgresReminderTriggers, reminderDeliverySchema, reminderJobSchema } from "./reminder-schema.ts";
+import { logger } from "./log.ts";
 
 const schema = [
   // Which version of this list the database was last set up with (see setUpSchema).
@@ -82,7 +83,7 @@ async function storedSchemaVersion(query: Query) {
 }
 
 /** Brings the schema up to date. Returns whether anything had to run. */
-export async function setUpSchema(database: TaskDatabase, log: Pick<Console, "info"> = console) {
+export async function setUpSchema(database: TaskDatabase, log: Pick<typeof logger, "info"> = logger) {
   if (await storedSchemaVersion((sql, values) => database.query(sql, values)) === schemaVersion) return "current";
   for (let attempt = 1; ; attempt++) {
     try {
@@ -99,8 +100,9 @@ export async function setUpSchema(database: TaskDatabase, log: Pick<Console, "in
     } catch (error) {
       const code = (error as { code?: string }).code;
       if (!code || !retryableLockErrors.has(code) || attempt >= schemaAttempts) throw error;
-      log.info(`Schema setup waited on a running query (${code === "40P01" ? "deadlock" : "lock wait"}); ` +
-        `retrying in ${schemaRetryMs} ms (attempt ${attempt + 1} of ${schemaAttempts}).`);
+      log.info("Schema setup waited on a running query; retrying", {
+        reason: code === "40P01" ? "deadlock" : "lock wait", retry_in_ms: schemaRetryMs, attempt: attempt + 1, of: schemaAttempts,
+      });
       await delay(schemaRetryMs);
     }
   }
@@ -109,7 +111,7 @@ export async function setUpSchema(database: TaskDatabase, log: Pick<Console, "in
 export async function openPostgresDatabase(connectionString: string): Promise<TaskDatabase> {
   const poolMax = 5;
   const pool = new Pool({ connectionString, max: poolMax, connectionTimeoutMillis: 10_000 });
-  pool.on("error", () => console.error("An idle PostgreSQL connection closed unexpectedly."));
+  pool.on("error", (error) => logger.error("An idle PostgreSQL connection closed unexpectedly", { error }));
 
   const database: TaskDatabase = {
     dialect: "postgres",
@@ -163,7 +165,7 @@ export async function openPostgresDatabase(connectionString: string): Promise<Ta
     // failure here must not stop the app from starting.
     await database.query(postgresEmbeddingBackfill);
   } catch (error) {
-    console.error("Could not queue embedding jobs for older tasks.", error instanceof Error ? error.message : error);
+    logger.error("Could not queue embedding jobs for older tasks", { error });
   }
   return database;
 }

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { logger } from "./log.ts";
 
 const processes = ["server.ts", "worker.ts"].map((script) => ({
   script,
@@ -21,13 +22,13 @@ process.on("SIGINT", stop);
 try {
   await Promise.all(processes.map(({ script, child }) => new Promise<void>((resolve) => {
     child.on("error", (error) => {
-      console.error(`Could not run ${script}.`, error);
+      logger.error("Could not start a process", { script, error });
       process.exitCode = 1;
       stop();
     });
     child.once("close", (code, signal) => {
       if (!stopping) {
-        console.error(`${script} stopped unexpectedly with ${signal ?? `exit code ${code}`}.`);
+        logger.error("A process stopped unexpectedly; stopping the service", { script, exit_code: code, signal });
         process.exitCode = 1;
         stop();
       }

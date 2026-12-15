@@ -4,6 +4,7 @@ import { test, type TestContext } from "node:test";
 import pg from "pg";
 import { openPostgresDatabase, schemaVersion, setUpSchema } from "../postgres.ts";
 import { createScratchPostgres } from "./scratch-postgres.ts";
+import { logger } from "../log.ts";
 
 // Needs a disposable PostgreSQL server:  $env:TEST_DATABASE_URL = 'postgres://postgres:localtest@127.0.0.1:55432/postgres'
 const serverUrl = process.env.TEST_DATABASE_URL;
@@ -91,7 +92,7 @@ test("A deploy that changes the schema survives a deadlock with a worker: setup 
   const scene = await deployScene(t);
   await scene.pretendSchemaChanged();
   const logged: string[] = [];
-  t.mock.method(console, "info", (message: string) => logged.push(message));
+  t.mock.method(logger, "info", (message: string, fields?: object) => logged.push(JSON.stringify({ message, ...fields })));
 
   // The old worker, step 1 of a claim: mark a job as ours (locks `jobs`).
   await scene.worker.query("BEGIN");

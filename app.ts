@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
+import { logger as rootLogger, requestContext, requestIdFrom, type Logger } from "./log.ts";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
 import { addressRateLimitPolicy, chargeAddress, chargeApiKey, clientAddress, rateLimitPolicy, type RateLimitPolicy } from "./rate-limit.ts";
 import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
@@ -52,6 +53,22 @@ const frontendFiles = new Map([
   ["/tracker.js", { file: "tracker.js", contentType: "text/javascript; charset=utf-8" }],
 ]);
 
+// ---- Route names for logs and metrics ---------------------------------------------------------
+// A log line and a metric need the route, not the raw path: "/tasks/:id" rather than one entry
+// per task. A path that matches no route is "unmatched", so a scanner trying random URLs cannot
+// create an unbounded number of names.
+const knownRoutes = new Set([
+  ...frontendFiles.keys(), "/ws", "/healthz", "/readyz", "/metrics", "/admin/errors",
+  "/auth/signup", "/auth/login", "/auth/me", "/auth/logout", "/activity", "/notifications",
+  "/tasks", "/tasks/search", "/tasks/parse", "/tasks/:id",
+  "/api/keys", "/api/keys/:id", "/api/keys/:id/rotate", "/api/v1/tasks", "/api/v1/tasks/:id", "/api/v1/usage",
+]);
+
+export function routeOf(path: string) {
+  const route = path.replace(/\/[1-9]\d{0,15}(?=\/|$)/g, "/:id");
+  return knownRoutes.has(route) ? route : "unmatched";
+}
+
 function isTaskStatus(value: unknown): value is "todo" | "in_progress" | "done" {
   return value === "todo" || value === "in_progress" || value === "done";
 }
@@ -84,6 +101,12 @@ function sendJson(response: ServerResponse, status: number, body: unknown) {
   if (apiResponses.has(response) && status >= 400 && body && typeof body === "object" && "error" in body && typeof body.error === "string") {
     const { error: message, code } = body as { error: string; code?: string };
     body = { error: { type: apiErrorType(status), ...(code ? { code } : {}), message } };
+  }
+  // Every error answer names its request, so a person can hand over one string that finds it in
+  // the logs (the same id is in the X-Request-Id header of every response).
+  const requestId = requestContext.getStore()?.requestId;
+  if (status >= 400 && requestId && body && typeof body === "object" && !Array.isArray(body) && "error" in body) {
+    body = { ...body, request_id: requestId };
   }
   response.setHeader("Content-Type", "application/json");
   response.statusCode = status;
@@ -229,7 +252,8 @@ async function sendParsedTask(
   userId: number,
   multiple: boolean,
   drafts: ReturnType<typeof createSmartAddDraftStore>,
-  parseTask?: TaskParser,
+  parseTask: TaskParser | undefined,
+  log: Logger,
 ) {
   const body = await readJsonObject(request, response);
   if (!body) {
@@ -257,7 +281,7 @@ async function sendParsedTask(
   }
   const duration = Math.round(performance.now() - started);
   response.setHeader("Server-Timing", `groq;dur=${duration}`);
-  console.info(`Smart Add: Groq call took ${duration} ms.`);
+  log.info("Smart Add called Groq", { duration_ms: duration, failed });
 
   if (failed) {
     if (signal.aborted) {
@@ -288,7 +312,7 @@ export function createTaskServer(
   secureCookies = false,
   {
     cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now, trustProxyHops = 0,
-    keyRateLimit = rateLimitPolicy, addressRateLimit = addressRateLimitPolicy,
+    keyRateLimit = rateLimitPolicy, addressRateLimit = addressRateLimitPolicy, log = rootLogger,
   }: {
     cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder; activity?: ActivityStore;
     /** The clock for API keys (expiry, rate limits). Tests pass their own. */
@@ -297,12 +321,21 @@ export function createTaskServer(
     trustProxyHops?: number;
     /** The API's rate limits. Only a local load test changes them (see rateLimitPolicyFromEnv). */
     keyRateLimit?: RateLimitPolicy; addressRateLimit?: RateLimitPolicy;
+    /** Where logs go. Tests pass one that collects the lines. */
+    log?: Logger;
   } = {},
 ) {
   const accounts = createAccountStore(database);
   const apiKeys = createApiKeyStore(database, now, keyRateLimit);
   const loginRetryAfter = createLoginRateLimiter();
   const sessions = createSessionStore(database, secureCookies, (sessionHash) => taskSockets.closeSession(sessionHash));
+  /** The signed-in user, if any; also noted for this request's log lines. */
+  async function currentUser(request: IncomingMessage) {
+    const user = await sessions.currentUser(request);
+    const context = requestContext.getStore();
+    if (context && typeof user?.id === "number") context.userId = user.id;
+    return user;
+  }
   const drafts = createSmartAddDraftStore();
   const listCache = cacheEnabled ? createTaskListCache() : undefined;
   const taskColumns = "id, title, description, status, created_at, ai_generated, remind_at";
@@ -377,7 +410,11 @@ export function createTaskServer(
     if (header !== undefined) {
       const bearer = /^Bearer ([^\s]+)$/.exec(header);
       const result = bearer ? await apiKeys.authenticate(bearer[1]) : { rejected: "malformed" as const };
-      if (!("rejected" in result)) return result;
+      if (!("rejected" in result)) {
+        const context = requestContext.getStore();
+        if (context) Object.assign(context, { userId: result.userId, keyId: result.keyId });
+        return result;
+      }
       rejection = {
         malformed: { error: "Send the key as: Authorization: Bearer <your key>.", code: "invalid_authorization_header" },
         invalid: { error: "The API key is not valid.", code: "invalid_api_key" },
@@ -385,7 +422,7 @@ export function createTaskServer(
         expired: { error: "This API key has expired.", code: "api_key_expired" },
       }[result.rejected];
     } else {
-      const user = await sessions.currentUser(request);
+      const user = await currentUser(request);
       if (typeof user?.id === "number") return { keyId: undefined, userId: user.id, scopes: apiScopes };
       rejection = { error: "Send an API key: Authorization: Bearer <your key>.", code: "missing_api_key" };
     }
@@ -405,8 +442,8 @@ export function createTaskServer(
     if (forwardedForReported || trustProxyHops > 0 || header === undefined) return;
     forwardedForReported = true;
     const entries = String(header).split(",").filter((part) => part.trim()).length;
-    console.info(`X-Forwarded-For arrived with ${entries} ${entries === 1 ? "entry" : "entries"} and is ignored. ` +
-      "If that request sent none of its own, that is the number of proxies: set TRUST_PROXY_HOPS to it.");
+    log.info("X-Forwarded-For is ignored. If that request sent none of its own, this is the number of proxies: set TRUST_PROXY_HOPS to it.",
+      { forwarded_for_entries: entries });
   }
 
   function sendUpdatedTask(response: ServerResponse, userId: number, row: DatabaseRow | undefined) {
@@ -415,7 +452,24 @@ export function createTaskServer(
     sendTask(response, task);
   }
 
-  const server = createServer(async (request, response) => {
+  // Every request: an id (the caller's X-Request-Id, or a new one), echoed in the response, and
+  // one log line when it is over, with what was asked, the answer and how long it took.
+  const server = createServer((request, response) => {
+    const context = { requestId: requestIdFrom(request.headers["x-request-id"], randomUUID) };
+    response.setHeader("X-Request-Id", context.requestId);
+    const started = performance.now();
+    const route = routeOf((request.url ?? "").split("?", 1)[0]);
+    response.once("close", () => requestContext.run(context, () => {
+      const status = response.statusCode;
+      log[status >= 500 ? "error" : "info"]("request", {
+        method: request.method, route, status, duration_ms: Math.round((performance.now() - started) * 10) / 10,
+        ...(response.writableFinished ? {} : { aborted: true }),
+      });
+    }));
+    requestContext.run(context, () => handleRequest(request, response));
+  });
+
+  async function handleRequest(request: IncomingMessage, response: ServerResponse) {
     try {
       let target = request.url ?? "";
       let path = target.split("?", 1)[0];
@@ -488,7 +542,7 @@ export function createTaskServer(
           sendMethodNotAllowed(response, "GET, HEAD");
           return;
         }
-        const user = await sessions.currentUser(request);
+        const user = await currentUser(request);
         if (!user) {
           sendJson(response, 401, loginRequired);
           return;
@@ -522,7 +576,7 @@ export function createTaskServer(
           sendMethodNotAllowed(response, allowed);
           return;
         }
-        const user = await sessions.currentUser(request);
+        const user = await currentUser(request);
         if (typeof user?.id !== "number") {
           sendJson(response, 401, { error: "Sign in to manage API keys. API keys cannot manage keys." });
           return;
@@ -581,7 +635,7 @@ export function createTaskServer(
 
         if (path === "/" || path === "/api-keys" || path === "/login" || path === "/signup") {
           response.setHeader("Cache-Control", "no-store");
-          const signedIn = Boolean(await sessions.currentUser(request));
+          const signedIn = Boolean(await currentUser(request));
           const forSignedIn = path === "/" || path === "/api-keys";
           if (forSignedIn ? !signedIn : signedIn) {
             response.statusCode = 303;
@@ -604,7 +658,7 @@ export function createTaskServer(
           sendMethodNotAllowed(response, "GET, HEAD");
           return;
         }
-        const user = await sessions.currentUser(request);
+        const user = await currentUser(request);
         if (typeof user?.id !== "number") {
           sendJson(response, 401, loginRequired);
           return;
@@ -633,7 +687,7 @@ export function createTaskServer(
             return;
           }
           // MongoDB is unreachable: only the feed is affected.
-          console.error("Could not load the activity feed.", error instanceof Error ? error.message : error);
+          log.error("Could not load the activity feed", { error });
           sendJson(response, 503, { error: "The activity feed is unavailable right now. Your tasks are not affected." });
         }
         return;
@@ -645,7 +699,7 @@ export function createTaskServer(
           sendMethodNotAllowed(response, "GET, HEAD");
           return;
         }
-        const user = await sessions.currentUser(request);
+        const user = await currentUser(request);
         if (typeof user?.id !== "number") {
           sendJson(response, 401, loginRequired);
           return;
@@ -664,7 +718,8 @@ export function createTaskServer(
       if (path === "/api/v1" || path.startsWith("/api/v1/")) {
         apiResponses.add(response);
         response.setHeader("Cache-Control", "no-store");
-        response.setHeader("Request-Id", randomUUID());
+        // Day 11's name for it, kept for API clients; same value as X-Request-Id.
+        response.setHeader("Request-Id", requestContext.getStore()?.requestId ?? randomUUID());
         const apiPath = path.slice("/api/v1".length);
         if (apiPath !== "/tasks" && apiPath !== "/usage" && !/^\/tasks\/[1-9]\d*$/.test(apiPath)) {
           sendJson(response, 404, { error: `No such endpoint: ${request.method} ${path}` });
@@ -723,7 +778,7 @@ export function createTaskServer(
         return;
       }
       response.setHeader("Cache-Control", "no-store");
-      const user = apiCaller ? { id: apiCaller.userId } : await sessions.currentUser(request);
+      const user = apiCaller ? { id: apiCaller.userId } : await currentUser(request);
       if (!user || typeof user.id !== "number") {
         sendJson(response, 401, loginRequired);
         return;
@@ -845,7 +900,7 @@ export function createTaskServer(
         } catch (error) {
           if (!(error instanceof EmbeddingUnavailableError)) throw error;
           // The model could not load. Only search is affected; every other route keeps working.
-          console.error("Semantic search is unavailable.", error.cause ?? error);
+          log.error("Semantic search is unavailable", { error: error.cause ?? error });
           response.setHeader("Retry-After", 30);
           sendJson(response, 503, searchUnavailable);
         }
@@ -862,7 +917,7 @@ export function createTaskServer(
           sendJson(response, 422, { error: "multiple must be true or false." });
           return;
         }
-        await sendParsedTask(request, response, userId, multiple === "true", drafts, parseTask);
+        await sendParsedTask(request, response, userId, multiple === "true", drafts, parseTask, log);
         return;
       }
 
@@ -949,11 +1004,11 @@ export function createTaskServer(
       }
     } catch (error) {
       if (!response.destroyed) {
-        console.error("Could not handle request.", error);
+        log.error("Unhandled error in a route", { error, method: request.method, route: routeOf((request.url ?? "").split("?", 1)[0]) });
         sendJson(response, 500, { error: "Could not handle request" });
       }
     }
-  });
+  }
 
   const taskSockets = attachTaskSockets(server, sessions.socketSession, secureCookies, heartbeatMs);
   return Object.assign(server, { closeTaskSockets: taskSockets.closeTaskSockets });

@@ -7,6 +7,7 @@ import { createLocalEmbedder } from "./embeddings.ts";
 import { createReminderQueue } from "./reminder-queue.ts";
 import { runRateLimitJanitor } from "./rate-limit.ts";
 import { runReminderWorker } from "./reminder-worker.ts";
+import { logger } from "./log.ts";
 
 const shutdown = new AbortController();
 const stop = () => shutdown.abort();
@@ -18,8 +19,9 @@ try {
   // Only when MONGODB_URL is set: the same switch the API uses to queue events.
   const activity = openConfiguredActivityStore();
   try {
-    console.info(`Worker polling ${database.dialect === "postgres" ? "PostgreSQL" : "SQLite"} for reminders and embeddings.`);
-    console.info(`Activity relay: ${activity ? "copying outbox events to MongoDB" : "off (set MONGODB_URL to turn it on)"}`);
+    logger.info("Worker started", {
+      database: database.dialect, activity_relay: activity ? "mongodb" : "off (set MONGODB_URL to turn it on)",
+    });
     // Loops sharing one process: reminders, turning task text into vectors, and the activity outbox.
     await Promise.all([
       runReminderWorker(createReminderQueue(database), shutdown.signal),

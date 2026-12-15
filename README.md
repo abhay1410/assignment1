@@ -349,7 +349,7 @@ The API uses ordinary HTTP status codes. `2xx` means it worked, `4xx` means some
 {"error":{"type":"authentication_error","code":"api_key_revoked","message":"This API key has been revoked."}}
 ```
 
-`type` says which kind of error it is, `code` (when present) says exactly what happened and is safe to compare in code, and `message` is written for a person and may change. Each response also has a `Request-Id` header; include it when you report a problem.
+`type` says which kind of error it is, `code` (when present) says exactly what happened and is safe to compare in code, and `message` is written for a person and may change. Each response also has a `Request-Id` header (the same value as `X-Request-Id`), and every error body a `request_id`; include it when you report a problem.
 
 | Status | `type` | When |
 | --- | --- | --- |
@@ -819,6 +819,37 @@ node load/render-run.ts
 - **The first 15 seconds after idle are still slower**: p50 292 ms against 122 ms warm, and p99 1,058 ms against 301 ms. The likely cause is the database rather than the app: Neon's free plan suspends the database after a few minutes without queries, so the first queries wait for it to resume and the pool's connections are opened again. The data here does not prove that; it would take the server's own timings (`LOAD_DIAGNOSTICS=1`) on Render.
 - **429s are most of the traffic, as designed.** About 70% of requests were refused: a burst of 10, then 1 a second for 15 seconds, is about 25 allowed out of 75. None of the 150 requests failed in any other way. One client's task create got through in each run, but its update and delete were refused, so each run left one "Load test task" in the account.
 - **Warm latency on Render (122 ms p50) is about 40 times the local 3 ms.** Every request crosses the internet to Render and then to Neon in another network, and the free instance has a fraction of a CPU. Those round trips, not the code, set Render's floor.
+
+## Observability
+
+What the running system says about itself: logs that can be searched by field, an id that ties a user's complaint to the exact request, and (below) metrics and health checks.
+
+### Logs: one JSON object per line
+
+Every process (the API, the worker, and the launcher that runs both on Render) writes its logs through [`log.ts`](log.ts), one JSON object per line on stdout:
+
+```json
+{"level":"info","time":"2026-12-15T12:35:55.806Z","message":"request","process":"server","request_id":"demo-123","method":"GET","route":"/tasks/:id","status":401,"duration_ms":0.4}
+```
+
+- **Every request gets one line when it ends**: `method`, `route`, `status`, `duration_ms`, and `user_id` and `key_id` once the caller is known. `route` is the route's name (`/tasks/:id`), not the raw path, so lines group by endpoint, and a path that matches no route is `unmatched`, so a bot trying random URLs cannot create endless names. A request whose client hung up first is marked `"aborted": true`.
+- **Every other line written while a request is being handled carries the same `request_id`** (and user and key) without being passed around: Node's `AsyncLocalStorage` follows the request through every `await`. An unhandled error's stack, for example, lands next to the request that hit it.
+- **The worker logs in the same shape**, with the job's id in fields (`"job_id":41,"task_id":7,"attempts":3,"retry_at":"…"`) instead of inside a sentence, so "everything that happened to job 41" is a filter, not a text search.
+- **Secrets never reach a line.** The logger replaces any field named like a credential (`password`, `cookie`, `authorization`, `token`, `api_key`, `session`, `body`) with `"[redacted]"`, and scrubs anything shaped like an API key (`tk_live_…`), a bearer token or a session cookie out of every message and error, stack included. Request bodies are never logged at all. That is done in the logger, not left to each call, so a careless `log.error("…", { request })` still cannot leak.
+- **Levels:** `debug`, `info`, `warn`, `error`; `LOG_LEVEL` picks the lowest one written (default `info`, `silent` for none). Under `node --test` the default is `silent`, so request lines do not bury the test report; the tests that check logging collect the lines themselves. Request lines for answers below 500 are `info`, so `LOG_LEVEL=warn` drops them and keeps failures. (The Day 12 load test numbers were measured before request logging existed; at 1,000+ requests a second, a line each is real work, so a load run should say which it used.)
+
+Why JSON lines rather than readable sentences: Render (or any log service) can then filter on `status >= 500` or `request_id = "…"`. The price is that raw logs are harder to read by eye in a terminal.
+
+### Request ids
+
+Every response has an `X-Request-Id` header. If the request brought its own (for example from a proxy or a client that wants to trace its calls), it is reused when it is plain text of at most 128 characters (letters, digits, `.`, `_`, `:`, `-`); anything else is replaced with a new UUID, so a header cannot inject text into logs. Every error body includes it too, in both error formats:
+
+```json
+{"error":"Sign in to continue.","request_id":"demo-123"}
+{"error":{"type":"authentication_error","code":"invalid_api_key","message":"The API key is not valid."},"request_id":"api-401"}
+```
+
+So a person who hits an error can hand over one string, and that string finds their exact request, and every line it caused, in the logs. (`/api/v1` responses also keep Day 11's `Request-Id` header, with the same value.)
 
 ## Run the tests
 
