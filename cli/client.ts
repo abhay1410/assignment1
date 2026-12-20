@@ -1,28 +1,45 @@
 // The typed client for /api/v1. The only module that knows the base URL, the auth header and
 // what the API's answers look like; the commands call methods and get typed values or an error.
 
+import { readRetryAfter, realTiming, withRetries, type Retry, type Timing } from "./retry.ts";
+
+/** What both kinds of failure can say once the retries are over. */
+class RequestError extends Error {
+  /** How many times the request was sent. */
+  attempts = 1;
+  /** True when the change may have been made although no success arrived. */
+  outcomeUnknown = false;
+}
+
 /** The API answered, and the answer was an error. */
-export class ApiError extends Error {
+export class ApiError extends RequestError {
   readonly status: number;
   /** The API's stable code, such as "api_key_revoked"; not every error has one. */
   readonly code: string | undefined;
   /** Finds this exact request in the server's logs. */
   readonly requestId: string | undefined;
+  /** How long the server asked us to wait, when it did. */
+  readonly retryAfterMs: number | undefined;
 
-  constructor(status: number, message: string, code?: string, requestId?: string) {
+  constructor(status: number, message: string, code?: string, requestId?: string, retryAfterMs?: number) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.requestId = requestId;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
 /** No usable answer arrived: no connection, it dropped, or it took too long. */
-export class NetworkError extends Error {
-  constructor(message: string, cause: unknown) {
+export class NetworkError extends RequestError {
+  /** True when no connection was made, so the server cannot have seen the request. */
+  readonly neverConnected: boolean;
+
+  constructor(message: string, cause: unknown, neverConnected: boolean) {
     super(message, { cause });
     this.name = "NetworkError";
+    this.neverConnected = neverConnected;
   }
 }
 
@@ -70,12 +87,19 @@ export interface ClientOptions {
   key: string;
   /** Generous by default: a sleeping free Render instance takes tens of seconds to answer. */
   timeoutMs?: number;
+  timing?: Timing;
+  /** Called before each wait, so a program can say why nothing seems to happen. */
+  onRetry?: (retry: Retry) => void;
 }
 
 export type Client = ReturnType<typeof createClient>;
 
-export function createClient({ baseUrl, key, timeoutMs = 90_000 }: ClientOptions) {
-  async function request<T>(method: string, path: string, body?: object): Promise<T> {
+export function createClient({ baseUrl, key, timeoutMs = 90_000, timing = realTiming, onRetry }: ClientOptions) {
+  const request = <T>(method: string, path: string, body?: object) =>
+    withRetries<T>((mayHaveLanded) => send(method, path, body, mayHaveLanded), { repeatable: method !== "POST", timing, onRetry });
+
+  /** One attempt. */
+  async function send<T>(method: string, path: string, body: object | undefined, mayHaveLanded: boolean): Promise<T> {
     let response: Response;
     let text: string;
     try {
@@ -92,9 +116,11 @@ export function createClient({ baseUrl, key, timeoutMs = 90_000 }: ClientOptions
       });
       text = await response.text();
     } catch (error) {
-      throw new NetworkError(describeNetworkError(error, baseUrl, timeoutMs), error);
+      throw new NetworkError(describeNetworkError(error, baseUrl, timeoutMs), error, connectFailures.has(networkCode(error) ?? ""));
     }
-    if (!response.ok) throw toApiError(response, text);
+    // A DELETE whose answer was lost finds nothing the second time, because the first one worked.
+    if (method === "DELETE" && mayHaveLanded && response.status === 404) return undefined as T;
+    if (!response.ok) throw toApiError(response, text, timing.now());
     if (response.status === 204) return undefined as T;
     try {
       return JSON.parse(text) as T;
@@ -116,7 +142,7 @@ export function createClient({ baseUrl, key, timeoutMs = 90_000 }: ClientOptions
 }
 
 /** Reads the API's error body, or makes do when a proxy in front of it answered with a web page. */
-function toApiError(response: Response, text: string) {
+function toApiError(response: Response, text: string, now: number) {
   let message = `The server answered ${response.status}.`;
   let code: string | undefined;
   try {
@@ -124,12 +150,20 @@ function toApiError(response: Response, text: string) {
     if (typeof error?.message === "string") message = error.message;
     if (typeof error?.code === "string") code = error.code;
   } catch { /* not the API's own error: keep the status */ }
-  return new ApiError(response.status, message, code, response.headers.get("x-request-id") ?? undefined);
+  return new ApiError(response.status, message, code, response.headers.get("x-request-id") ?? undefined,
+    readRetryAfter(response.headers.get("retry-after"), now));
 }
+
+/** Failures from before there was a connection. Any other may have come after the request was read. */
+const connectFailures = new Set([
+  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+/** fetch says only "fetch failed"; the useful part (ECONNREFUSED, ENOTFOUND) is in its cause. */
+const networkCode = (error: unknown) => ((error as Error)?.cause as { code?: string } | undefined)?.code;
 
 function describeNetworkError(error: unknown, baseUrl: string, timeoutMs: number) {
   if (error instanceof Error && error.name === "TimeoutError") return `${baseUrl} did not answer within ${timeoutMs / 1000} s.`;
-  // fetch says only "fetch failed"; the useful part (ECONNREFUSED, ENOTFOUND) is in its cause.
-  const code = ((error as Error)?.cause as { code?: string } | undefined)?.code;
+  const code = networkCode(error);
   return `Could not reach ${baseUrl}${code ? ` (${code})` : ""}.`;
 }

@@ -2,8 +2,9 @@
 // tests can call it directly. Results go to stdout; everything else goes to stderr.
 
 import { parseArgs, type ParseArgsConfig } from "node:util";
-import { ApiError, createClient, taskStatuses, type TaskStatus } from "./client.ts";
+import { ApiError, createClient, NetworkError, taskStatuses, type TaskStatus } from "./client.ts";
 import { configPath, loadConfig, saveConfig } from "./config.ts";
+import { retryPolicy, type Retry, type Timing } from "./retry.ts";
 import { formatTable, oneLine } from "./table.ts";
 
 export const exitCodes = { success: 0, failure: 1, usage: 2 } as const;
@@ -16,6 +17,7 @@ export interface Io {
   stderr(text: string): void;
   /** The key, from a hidden prompt or from stdin. */
   readKey(): Promise<string>;
+  timing: Timing;
 }
 
 /** The command was typed wrong: exit 2 and point at the help. */
@@ -48,7 +50,7 @@ In a script, pipe the key in:  tk login < key.txt`,
       const url = readUrl((values.url as string | undefined) ?? defaultUrl);
       if (values.key !== undefined) io.stderr("Warning: a key typed as --key stays in your shell's history. Plain `tk login` asks for it instead.\n");
       const key = cleanKey((values.key as string | undefined) ?? await io.readKey());
-      const { name } = await identify(url, key);
+      const { name } = await identify(io, url, key);
       const path = configPath(io.env);
       saveConfig(path, { url, key });
       io.stdout(`Logged in to ${url} with ${name}.\nKey saved in ${path}\n`);
@@ -67,7 +69,7 @@ Options:
     async run({ values, positionals }, io) {
       expectArguments(positionals, 0);
       const { baseUrl: url, key } = savedLogin(io);
-      const { name, matches } = await identify(url, key);
+      const { name, matches } = await identify(io, url, key);
       const requests = matches.length === 1 ? matches[0].total : null;
       if (values.json) {
         printJson(io, {
@@ -96,7 +98,7 @@ Examples:
       expectArguments(positionals, 0);
       const status = values.status as string | undefined;
       if (status !== undefined && !isTaskStatus(status)) throw new UsageError(`--status must be ${taskStatuses.join(", ")}; got "${status}"`);
-      const tasks = await createClient(savedLogin(io)).listTasks(status);
+      const tasks = await connect(io).listTasks(status);
       if (values.json) return printJson(io, tasks);
       if (tasks.length === 0) return io.stderr("No tasks.\n");
       io.stdout(formatTable(["ID", "STATUS", "CREATED", "TITLE"],
@@ -117,7 +119,7 @@ Example:
     options: { description: { type: "string", short: "d" }, json: { type: "boolean" } },
     async run({ values, positionals }, io) {
       const title = oneArgument(positionals, "a title");
-      const task = await createClient(savedLogin(io)).addTask({ title, description: values.description as string | undefined });
+      const task = await connect(io).addTask({ title, description: values.description as string | undefined });
       if (values.json) return printJson(io, task);
       io.stdout(`Added task ${task.id}: ${oneLine(task.title)}\n`);
     },
@@ -135,7 +137,7 @@ Example:
     options: { json: { type: "boolean" } },
     async run({ values, positionals }, io) {
       const id = readId(positionals);
-      const task = await createClient(savedLogin(io)).updateTask(id, { status: "done" });
+      const task = await connect(io).updateTask(id, { status: "done" });
       if (values.json) return printJson(io, task);
       io.stdout(`Done: ${task.id}: ${oneLine(task.title)}\n`);
     },
@@ -151,7 +153,7 @@ Options:
     options: {},
     async run({ positionals }, io) {
       const id = readId(positionals);
-      await createClient(savedLogin(io)).deleteTask(id);
+      await connect(io).deleteTask(id);
       io.stdout(`Deleted task ${id}.\n`);
     },
   },
@@ -171,7 +173,7 @@ Example:
     options: { json: { type: "boolean" } },
     async run({ values, positionals }, io) {
       const query = oneArgument(positionals, "what to search for");
-      const found = await createClient(savedLogin(io)).searchTasks(query);
+      const found = await connect(io).searchTasks(query);
       if (values.json) return printJson(io, found);
       // Leaving tasks out silently would look like "no match", so say it; on stderr, beside the table.
       if (found.not_embedded > 0) {
@@ -189,10 +191,20 @@ Example:
  * of the account, so the key is matched by its last four characters. Two keys could share those,
  * and then no name is claimed.
  */
-async function identify(url: string, key: string) {
+async function identify(io: Io, url: string, key: string) {
   const hint = key.slice(-4);
-  const matches = (await createClient({ baseUrl: url, key }).usage()).keys.filter((used) => used.key_hint === hint);
+  const matches = (await connect(io, { baseUrl: url, key }).usage()).keys.filter((used) => used.key_hint === hint);
   return { matches, name: matches.length === 1 ? `key "${matches[0].name}" (ends in ${hint})` : `the key ending in ${hint}` };
+}
+
+function connect(io: Io, login = savedLogin(io)) {
+  return createClient({ ...login, timing: io.timing, onRetry: (retry) => io.stderr(describeRetry(retry)) });
+}
+
+/** Without this, a wait looks like a hang. */
+function describeRetry({ error, waitMs, attempt }: Retry) {
+  const what = error instanceof NetworkError ? error.message : `The server answered ${error.status}.`;
+  return `${what} Trying again in ${(waitMs / 1_000).toFixed(1)} s (attempt ${attempt} of ${retryPolicy.maxAttempts}).\n`;
 }
 
 function savedLogin(io: Io) {
@@ -297,9 +309,15 @@ function parseCommandLine(args: string[], command: Command) {
 function explain(error: unknown) {
   if (error instanceof ApiError) {
     if (error.status === 401) return `your key is wrong or revoked, run tk login. (The server said: ${error.message})`;
-    return `${error.message}${error.requestId ? ` (status ${error.status}, request ${error.requestId})` : ` (status ${error.status})`}`;
+    return `${error.message}${error.requestId ? ` (status ${error.status}, request ${error.requestId})` : ` (status ${error.status})`}${explainAttempts(error)}`;
   }
+  if (error instanceof NetworkError) return error.message + explainAttempts(error);
   return error instanceof Error ? error.message : String(error);
+}
+
+function explainAttempts({ attempts, outcomeUnknown }: ApiError | NetworkError) {
+  return (attempts > 1 ? ` Gave up after ${attempts} attempts.` : "") +
+    (outcomeUnknown ? " The task may have been added anyway, so this was not tried again. Check with tk list first." : "");
 }
 
 /** A key pasted in the wrong place must not be repeated in an error message. */

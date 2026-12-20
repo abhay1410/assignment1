@@ -8,11 +8,13 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { saveConfig } from "../cli/config.ts";
+import { ApiError } from "../cli/client.ts";
 import { run } from "../cli/main.ts";
+import { withRetries } from "../cli/retry.ts";
 import { useSqliteDatabase } from "../database.ts";
 import { createEmbeddingQueue } from "../embedding-queue.ts";
 import { processNextEmbedding } from "../embedding-worker.ts";
-import { startApiServer } from "./api-helpers.ts";
+import { startApiServer, testClock } from "./api-helpers.ts";
 import { createFakeEmbedder } from "./fake-embedder.ts";
 
 const key = `tk_live_${"a".repeat(39)}WXYZ`;
@@ -46,19 +48,35 @@ function json(response: ServerResponse, status: number, body: unknown) {
   response.writeHead(status, { "Content-Type": "application/json", "X-Request-Id": "req-1" }).end(JSON.stringify(body));
 }
 
+/** An address where nothing listens: a server had this port a moment ago and closed. */
+async function closedUrl() {
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as { port: number };
+  server.close();
+  await once(server, "close");
+  return `http://127.0.0.1:${port}`;
+}
+
 /** One user's computer: its own config folder, and what `tk` printed. */
 function computer(t: TestContext, typedKey = key) {
   const folder = mkdtempSync(join(tmpdir(), "tk-test-"));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const env = { TK_CONFIG_DIR: join(folder, "tk") };
+  const waits: number[] = [];
+  const clock = testClock();
   return {
     env,
+    /** Every wait tk asked for, in milliseconds. None of them is real: the clock just jumps. */
+    waits,
+    clock,
     configFile: join(env.TK_CONFIG_DIR, "config.json"),
     logIn: (url: string) => saveConfig(join(env.TK_CONFIG_DIR, "config.json"), { url, key: typedKey }),
     async tk(...argv: string[]) {
       let out = "", err = "";
       const code = await run(argv, {
         env, stdout: (text) => { out += text; }, stderr: (text) => { err += text; }, readKey: async () => typedKey,
+        timing: { now: clock.now, random: () => 0.5, sleep: async (ms) => { waits.push(ms); clock.advance(ms); } },
       });
       return { code, out, err };
     },
@@ -163,9 +181,9 @@ test("Clear failures: not logged in, damaged config, no server, a web page inste
   assert.equal(bad.code, 1);
   assert.match(bad.err, /502/);
 
-  const closed = await tk("login", "--url", "http://127.0.0.1:1");
+  const closed = await tk("login", "--url", await closedUrl());
   assert.equal(closed.code, 1);
-  assert.match(closed.err, /Could not reach http:\/\/127\.0\.0\.1:1/);
+  assert.match(closed.err, /Could not reach http:\/\/127\.0\.0\.1:\d+ \(ECONNREFUSED\)/);
 });
 
 test("tk list prints a table, or with --json exactly what the API sent", async (t) => {
@@ -264,6 +282,146 @@ test("Against the real API: login and whoami, then a revoked key", async (t) => 
   const revoked = await tk("whoami");
   assert.equal(revoked.code, 1);
   assert.match(revoked.err, /run tk login/);
+});
+
+// ---- Retries -----------------------------------------------------------------------------------
+
+/** Answers each request with the next step; the last step repeats. "drop" cuts the connection instead of answering. */
+function script(...steps: (number | "drop" | { status: number; retryAfter: string })[]) {
+  let next = 0;
+  return (request: IncomingMessage, response: ServerResponse) => {
+    const step = steps[Math.min(next++, steps.length - 1)];
+    if (step === "drop") return void request.socket.destroy();
+    const status = typeof step === "number" ? step : step.status;
+    if (typeof step === "object") response.setHeader("Retry-After", step.retryAfter);
+    if (status === 204) return void response.writeHead(204).end();
+    json(response, status, status < 400 ? (request.method === "GET" ? tasks : tasks[0]) : { error: { type: "x", message: "Nope." } });
+  };
+}
+
+async function against(t: TestContext, ...steps: Parameters<typeof script>) {
+  const server = await fakeServer(t, script(...steps));
+  const person = computer(t);
+  person.logIn(server.url);
+  return { ...person, requests: server.requests };
+}
+
+test("429 waits exactly what Retry-After says, then tries again, for a POST too", async (t) => {
+  const { tk, waits, requests } = await against(t, { status: 429, retryAfter: "7" }, 200);
+  const list = await tk("list", "--json");
+  assert.equal(list.code, 0);
+  assert.deepEqual(JSON.parse(list.out), tasks, "the notice about waiting is not in the JSON");
+  assert.match(list.err, /answered 429\. Trying again in 7\.0 s \(attempt 2 of 4\)/);
+  assert.deepEqual(waits, [7_000]);
+  assert.equal(requests.length, 2);
+
+  const add = await against(t, { status: 429, retryAfter: "1" }, 201);
+  assert.equal((await add.tk("add", "x")).code, 0);
+  assert.equal(add.requests.length, 2);
+});
+
+test("Retry-After can be a date, and can be missing", async (t) => {
+  const date = await against(t, { status: 429, retryAfter: new Date(testClock().now() + 5_000).toUTCString() }, 200);
+  assert.equal((await date.tk("list")).code, 0);
+  assert.deepEqual(date.waits, [5_000]);
+
+  const missing = await against(t, 429, 200);
+  assert.equal((await missing.tk("list")).code, 0);
+  assert.deepEqual(missing.waits, [750]);
+});
+
+test("429 is bounded: by attempts, and by how long the server asks to wait", async (t) => {
+  const busy = await against(t, { status: 429, retryAfter: "2" });
+  const result = await busy.tk("list");
+  assert.equal(result.code, 1);
+  assert.match(result.err, /status 429.*Gave up after 4 attempts/);
+  assert.deepEqual(busy.waits, [2_000, 2_000, 2_000]);
+  assert.equal(busy.requests.length, 4);
+
+  const hour = await against(t, { status: 429, retryAfter: "3600" });
+  assert.equal((await hour.tk("list")).code, 1);
+  assert.deepEqual([hour.waits, hour.requests.length], [[], 1], "never earlier than asked: it stops instead");
+});
+
+test("500 backs off for longer each time, with jitter, then gives up loudly", async (t) => {
+  const { tk, waits, requests } = await against(t, 500);
+  const result = await tk("list");
+  assert.deepEqual([result.code, result.out], [1, ""]);
+  assert.match(result.err, /status 500.*Gave up after 4 attempts/);
+  assert.deepEqual(waits, [750, 1_500, 3_000]); // random() is 0.5: the middle of each range
+  assert.equal(requests.length, 4);
+
+  // The same policy at both ends of the dice.
+  for (const [random, expected] of [[0, [500, 1_000, 2_000]], [1, [1_000, 2_000, 4_000]]] as const) {
+    const seen: number[] = [];
+    const always = withRetries(async () => { throw new ApiError(503, "down"); },
+      { repeatable: true, timing: { now: () => 0, random: () => random, sleep: async (ms) => { seen.push(ms); } } });
+    await assert.rejects(always, /down/);
+    assert.deepEqual(seen, expected);
+  }
+});
+
+test("A short outage is survived, and a 503's Retry-After is respected", async (t) => {
+  const outage = await against(t, 502, "drop", 200);
+  assert.equal((await outage.tk("list")).code, 0);
+  assert.deepEqual(outage.waits, [750, 1_500]);
+
+  const search = await against(t, { status: 503, retryAfter: "30" }, 200);
+  await search.tk("list");
+  assert.deepEqual(search.waits, [30_000]);
+});
+
+test("401 and other 4xx fail at once, with zero retries", async (t) => {
+  const refused = await against(t, 401);
+  const result = await refused.tk("list");
+  assert.equal(result.code, 1);
+  assert.match(result.err, /your key is wrong or revoked, run tk login/);
+  assert.deepEqual([refused.waits, refused.requests.length], [[], 1]);
+
+  for (const status of [403, 404, 422]) {
+    const other = await against(t, status);
+    assert.equal((await other.tk("list")).code, 1);
+    assert.equal(other.requests.length, 1, String(status));
+  }
+});
+
+test("A POST that may have landed is never repeated, and the error says so", async (t) => {
+  for (const failure of [500, "drop"] as const) {
+    const { tk, waits, requests } = await against(t, failure, 201);
+    const result = await tk("add", "x");
+    assert.equal(result.code, 1);
+    assert.match(result.err, /may have been added anyway.*Check with tk list/);
+    assert.deepEqual([waits, requests.length], [[], 1], String(failure));
+  }
+});
+
+test("With no connection at all, even a POST is tried again: the server never saw it", async (t) => {
+  const { tk, logIn, waits } = computer(t);
+  logIn(await closedUrl());
+  const result = await tk("add", "x");
+  assert.equal(result.code, 1);
+  assert.match(result.err, /Gave up after 4 attempts/);
+  assert.doesNotMatch(result.err, /may have been added/);
+  assert.equal(waits.length, 3);
+});
+
+test("A DELETE whose answer was lost is done when the retry finds nothing; a plain 404 is still an error", async (t) => {
+  const lost = await against(t, "drop", 404);
+  assert.deepEqual([(await lost.tk("rm", "1")).code, lost.requests.length], [0, 2]);
+  const missing = await against(t, 404);
+  assert.equal((await missing.tk("rm", "1")).code, 1);
+  const limited = await against(t, { status: 429, retryAfter: "1" }, 404); // refused, so it cannot have deleted anything
+  assert.equal((await limited.tk("rm", "1")).code, 1);
+});
+
+test("Against the real API: a fast loop runs into the rate limit and waits its way through", async (t) => {
+  const person = computer(t);
+  const { baseUrl, signIn } = await startApiServer(t, person.clock.now); // tk's waits move the server's clock too
+  saveConfig(person.configFile, { url: baseUrl, key: (await signIn("cli@example.test").mintKey()).key });
+  for (let n = 1; n <= 13; n++) assert.equal((await person.tk("add", `Task ${n}`)).code, 0, `task ${n}`);
+  assert.deepEqual(person.waits, [1_000, 1_000, 1_000], "a burst of 10, then one a second");
+  person.clock.advance(60_000);
+  assert.equal(JSON.parse((await person.tk("list", "--json")).out).length, 13);
 });
 
 test("The real program: the key piped to stdin, results on stdout, errors on stderr", async (t) => {

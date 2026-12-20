@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { run } from "./main.ts";
 import { readKey } from "./read-key.ts";
+import { realTiming } from "./retry.ts";
 
 // In `tk list | head`, head closes the pipe once it has enough. That is not an error.
 process.stdout.on("error", (error: NodeJS.ErrnoException) => {
@@ -14,4 +15,5 @@ process.exitCode = await run(process.argv.slice(2), {
   stdout: (text) => process.stdout.write(text),
   stderr: (text) => process.stderr.write(text),
   readKey,
+  timing: realTiming,
 });
