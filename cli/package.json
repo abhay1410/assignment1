@@ -1,0 +1,13 @@
+{
+  "name": "tracker-cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "tk: a command-line client for the task tracker API",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "tk": "tk.ts"
+  }
+}

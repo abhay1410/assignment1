@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { createTaskServer } from "../app.ts";
 import { openTaskDatabase, useSqliteDatabase } from "../database.ts";
+import type { Embedder } from "../embeddings.ts";
 import type { Logger } from "../log.ts";
 
 /** A clock the test moves by hand. */
@@ -18,10 +19,10 @@ export function testClock(start = Date.parse("2030-01-01T09:00:00.000Z")) {
  * a second server on the same database, like a restart; the caller closes that database.
  */
 export async function startApiServer(
-  t: TestContext, now = testClock().now, existing?: DatabaseSync, { trustProxyHops = 0, log, adminToken }: { trustProxyHops?: number; log?: Logger; adminToken?: string } = {},
+  t: TestContext, now = testClock().now, existing?: DatabaseSync, { trustProxyHops = 0, log, adminToken, embedder }: { trustProxyHops?: number; log?: Logger; adminToken?: string; embedder?: Embedder } = {},
 ) {
   const sqlite = existing ?? openTaskDatabase(":memory:");
-  const server = createTaskServer(useSqliteDatabase(sqlite), undefined, false, { now, trustProxyHops, log, adminToken });
+  const server = createTaskServer(useSqliteDatabase(sqlite), undefined, false, { now, trustProxyHops, log, adminToken, embedder });
   t.after(async () => {
     server.closeTaskSockets();
     await new Promise((resolve) => server.close(resolve));

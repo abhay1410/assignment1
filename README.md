@@ -10,12 +10,12 @@ Render’s Free plan can take about a minute to wake after 15 minutes without tr
 
 ## Architecture
 
-A task tracker for people (browser, session cookie) and programs (API key), built over 13 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
+A task tracker for people (browser, session cookie) and programs (API key), built over 14 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
 
 ```mermaid
 flowchart LR
   B[Browser<br/>session cookie] -->|HTTPS + WebSocket| R
-  P[Program<br/>API key] -->|HTTPS /api/v1| R
+  P["Program, such as the tk CLI<br/>API key"] -->|HTTPS /api/v1| R
   R[Render proxy<br/>TLS, X-Forwarded-For] --> API
 
   subgraph SVC["One Render free instance (render-service.ts runs both)"]
@@ -36,7 +36,7 @@ flowchart LR
 
 | Store | Holds | Why this one |
 | --- | --- | --- |
-| **PostgreSQL** (Neon; SQLite locally and in most tests) | Users, sessions, tasks and their vectors (pgvector), API keys and usage, rate limit buckets, the `jobs` queue, the activity outbox, `error_events` | The source of truth. Transactions are what make "task + event + job, all or nothing" possible, so the queue and the outbox live here, next to the data they describe. `FOR UPDATE SKIP LOCKED` makes it a safe work queue for several workers. pgvector ranks search results inside the database instead of loading every vector. Rate limits live here so they survive restarts and are shared by every instance. |
+| **PostgreSQL** (Neon; SQLite locally and in most tests) | Users, sessions, tasks and their vectors (pgvector), API keys and usage, rate limit buckets, the `jobs` queue, the activity outbox, idempotency keys, `error_events` | The source of truth. Transactions are what make "task + event + job, all or nothing" possible, so the queue and the outbox live here, next to the data they describe. `FOR UPDATE SKIP LOCKED` makes it a safe work queue for several workers. pgvector ranks search results inside the database instead of loading every vector. Rate limits live here so they survive restarts and are shared by every instance. |
 | **MongoDB** (Atlas) | The activity feed: one document per change, with a snapshot of the task | An append-only, per-user history that is read newest first and expires by itself (TTL index), with documents whose shape varies by event. It is not trusted with anything the app cannot lose: the outbox in PostgreSQL is the record until the copy is done. |
 | **In memory** (each API process) | The task list cache (30 s, per user), Smart Add drafts, WebSocket connections and their sequence numbers, the login attempt limiter, `/metrics` counters | Things that are cheap to lose: a restart only means a cache miss, a reconnect, or a counter starting at 0. All of it is per process, which is exactly what has to change with a second instance (below). |
 | **The model in each process** | The embedding model (a 23 MB download; with it loaded in both processes the container used about 350 MB) | The API embeds search text and the worker embeds tasks, locally, with no paid API and no data leaving the service. |
@@ -48,7 +48,7 @@ flowchart LR
 | **Reminder worker** (in `worker.ts`) | Claims due `task_reminder` jobs, writes the notification, marks them done; 5 attempts with backoff, then `dead` | Reminders wait in `jobs`, nothing is lost. A job claimed mid-crash is taken again after its 60 s claim expires, and the `deliveries` row stops a double notification. The API does not notice; `tracker_jobs_oldest_due_seconds` and `/readyz` (`worker: behind`) do, and alert 3 pages after 10 minutes. |
 | **Embedding worker** | Turns new or edited tasks into vectors | New tasks are left out of search, which says how many (`not_embedded`); nothing else is affected. Dead jobs are retried every 15 minutes, so no task stays unsearchable for good. |
 | **Outbox relay** | Copies outbox rows to MongoDB, never gives up on one | The feed stops updating; events queue in PostgreSQL for up to 30 days and arrive late, each exactly once, at the time of the change. |
-| **Janitors** | Delete old rate limit rows, usage days, outbox rows and errors | Tables grow slowly. Nothing breaks for weeks. |
+| **Janitors** | Delete old rate limit rows, usage days, outbox rows, idempotency keys and errors | Tables grow slowly. Nothing breaks for weeks. |
 | **WebSocket fan-out** (inside the API) | Pushes each committed change to the user's other tabs | If the API restarts, sockets drop; the page reconnects with backoff (1 s, doubling to 30 s) and reloads the list, so it catches up. A missed event is detected by its sequence number and also reloads. |
 | **The whole worker process** | All of the above | [`render-service.ts`](render-service.ts) treats either process exiting as fatal and stops the service, so Render restarts both. A crash is loud. A worker that **hangs** without exiting is the quiet case, which is why the backlog age is measured. |
 
@@ -67,7 +67,7 @@ MongoDB being down is deliberately not on the list: task writes never touch it, 
 3. **Fewer database round trips per API request.** After Day 12's fix, each `/api/v1` request still makes four short trips one after another (address bucket, key lookup, key bucket, usage count). Measure first, then fold them into one statement, then size the pool from data. That raises what each instance can do, which only matters once item 1 lets the instances exist.
 4. **One copy of the embedding model:** a small embedding service, or a hosted embeddings API, instead of a copy in every process.
 
-The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [load testing](#load-testing), [observability](#observability).
+The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [CLI](#cli), [load testing](#load-testing), [observability](#observability).
 
 ## Run it locally
 
@@ -294,8 +294,8 @@ Each key has one or both of these scopes. Give a key only what it needs: a dashb
 
 | Scope | Allows |
 | --- | --- |
-| `tasks:read` | `GET` and `HEAD` on `/api/v1/tasks` and `/api/v1/tasks/{id}` |
-| `tasks:write` | `POST`, `PUT`, `PATCH` and `DELETE` on the same paths |
+| `tasks:read` | `GET` and `HEAD` on `/api/v1/tasks`, `/api/v1/tasks/search` and `/api/v1/tasks/{id}` |
+| `tasks:write` | `POST`, `PUT`, `PATCH` and `DELETE` on `/api/v1/tasks` and `/api/v1/tasks/{id}` |
 
 `GET /api/v1/usage` needs no scope: any working key can read its owner's usage. Calling a route without its scope returns `403` with the code `missing_scope`. Scopes are checked on the server for every request.
 
@@ -323,6 +323,7 @@ A task looks like this:
 | `PUT` | `/api/v1/tasks/{id}` | Replace the editable fields. | `200` and the task |
 | `PATCH` | `/api/v1/tasks/{id}` | Change only the fields you send. | `200` and the task |
 | `DELETE` | `/api/v1/tasks/{id}` | Delete the task. | `204` and no body |
+| `GET` | `/api/v1/tasks/search?q=` | Rank your tasks by [meaning](#semantic-search). `q` is 1 to 500 characters; optional `?limit=`, 10 by default and at most 50. | `200`, `results` with a `score` each, and `not_embedded`: tasks too new to be searched. `503` with `Retry-After` if the language model is unavailable. |
 
 Create a task:
 
@@ -357,6 +358,26 @@ curl -X DELETE https://abhay1410-task-tracker.onrender.com/api/v1/tasks/1 \
 ```
 
 Request bodies must be JSON with `Content-Type: application/json`, at most 64 KiB. The field rules are the same as for the browser's `/tasks` routes, described in [Endpoints](#endpoints).
+
+#### Creating a task safely: `Idempotency-Key`
+
+If the connection drops before you get the answer to a `POST`, you cannot tell whether the task was created. Send an `Idempotency-Key` header and you do not need to know: repeat the request with the same key, and you get the original answer instead of a second task.
+
+```bash
+curl https://abhay1410-task-tracker.onrender.com/api/v1/tasks \
+  -H "Authorization: Bearer $TRACKER_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: 5f0c1c9e-3a51-4c55-9d0e-0d6a0f8f5b11" \
+  -d '{"title":"Renew passport"}'
+```
+
+- Make a new random UUID for each task you want to create, and reuse it only to retry that request. Keys are 1 to 255 visible ASCII characters.
+- A repeated request answers `201` with the original task, as it was when created, and the header `Idempotent-Replayed: true`.
+- Keys belong to your account, not to one API key, and are remembered for 24 hours.
+- The same key with a different body is a `422` with the code `idempotency_key_reused`.
+- Only successes are remembered. After an error, the retry runs as if it were the first.
+
+How it works: the key, the task and the saved answer are written in one transaction ([`idempotency.ts`](idempotency.ts)), so a crash cannot leave one without the others. Two copies arriving together are settled by the table's primary key: the second waits for the first to finish, then replays its answer.
 
 ### Usage
 
@@ -425,7 +446,7 @@ The API uses ordinary HTTP status codes. `2xx` means it worked, `4xx` means some
 | `403` | `permission_error` | The key lacks the scope this route needs. Code: `missing_scope`. |
 | `404` | `not_found_error` | No such task, or it belongs to another account (the API does not say which), or no such endpoint. |
 | `405` | `invalid_request_error` | The method is not supported here. The `Allow` header lists the ones that are. |
-| `422` | `invalid_request_error` | A field is wrong, for example an empty `title`. |
+| `422` | `invalid_request_error` | A field is wrong, for example an empty `title`. Codes for the [`Idempotency-Key`](#creating-a-task-safely-idempotency-key) header: `invalid_idempotency_key`, `idempotency_key_reused`. |
 | `429` | `rate_limit_error` | Too many requests. Codes: `rate_limited`, `ip_rate_limited`. |
 | `5xx` | `api_error` | Something went wrong on our side. Retry later. |
 
@@ -453,6 +474,87 @@ Keys are managed only by a signed-in person, never by another key, so a leaked k
 - **The cost of that lock, and how it would scale.** Locking the key's row makes every request by one key wait its turn: a very busy key becomes a queue, and each request pays a database write before it does any work. The first version held the lock across a whole read-decide-write transaction, and the [load test](#load-testing) measured exactly this queue; taking the token in one statement made it about 2.5 times faster under load. At this app's limit (10 at once, 1 a second) the queue never grows past a few requests, so correctness wins. With a much higher limit or much more traffic, I would move the bucket out of the database row: keep the token count in Redis and take tokens with one atomic command (a small Lua script doing the same arithmetic), so requests never wait on a row lock. Usage counting would move off the request path too: each instance adds to counters in memory and flushes them every few seconds with one `UPDATE ... SET request_count = request_count + n` per key, and one upsert per key per day. The price is that a crash can lose a few seconds of counts and the limit can be slightly loose between instances, which is fine for metering but is why the limit itself would live in Redis and not in memory.
 - **Why a second limit per address.** The key limit alone has two gaps. Keys are free, so someone could make ten keys and get ten times the limit. And requests with made-up keys never reach a key's bucket at all, yet each one costs a database lookup. The address limit is checked first, before the key is even looked up, and closes both gaps. It is deliberately looser than the key limit, because many honest people can share one address (an office, a university, a mobile network), so a strict limit would punish them for each other. Addresses are stored only as SHA-256 hashes, and the worker deletes a bucket once it would be full again.
 - **Trusting `X-Forwarded-For` safely.** Behind Render's load balancer, every connection comes from the balancer, and the caller's real address is in `X-Forwarded-For`. Clients can send that header too, with anything in it, so the app trusts only the entries added by its own proxies: the last `TRUST_PROXY_HOPS` of them. Locally that setting is `0` and the header is ignored. The first time the app sees the header while it is ignored, it logs how many entries it had, which tells you the number to set.
+
+## CLI
+
+`tk` is the tracker from a terminal: a program that knows only the [public API](#for-developers), like anyone else's would. It has no dependencies, only Node 24. It lives in [`cli/`](cli), in this repository, because a change to the API and the client change it needs can then be tested and reviewed together.
+
+### Install
+
+```powershell
+git clone https://github.com/abhay1410/assignment1.git
+cd assignment1
+npm.cmd install -g ./cli
+```
+
+This puts `tk` on your `PATH` as a link to the folder, so keep the folder; a `git pull` there updates `tk`. `npm.cmd uninstall -g tracker-cli` removes it. (On macOS and Linux, type `npm`.)
+
+Then make a key on the tracker's **API keys** page, with both permissions, and log in:
+
+```
+$ tk login
+Paste your API key (it is not shown) and press Enter:
+Logged in to https://abhay1410-task-tracker.onrender.com with key "Laptop" (ends in IgBs).
+```
+
+### Use
+
+| Command | Does |
+| --- | --- |
+| `tk login` | Ask for a key without showing it, check it, save it. `--url` uses another server, such as `http://127.0.0.1:8000`. |
+| `tk whoami` | Check that the saved key works, and say which one it is. |
+| `tk list [--status todo\|in_progress\|done]` | List tasks. |
+| `tk add "title" [-d description]` | Add a task. |
+| `tk done <id>` | Mark a task as done. |
+| `tk rm <id>` | Delete a task. There is no undo. |
+| `tk search "query"` | Find tasks by [meaning](#semantic-search). |
+
+`tk --help` lists the commands and `tk <command> --help` explains one.
+
+```
+$ tk search "fix the sink"
+ID  SCORE  STATUS  TITLE
+1   0.54   todo    Call the plumber
+2   0.33   done    Buy milk
+```
+
+**In scripts.** `--json` (on every command but `login` and `rm`) prints JSON, and for tasks that is what the API sent. Results go to stdout; errors and notes ("No tasks.", "Trying again in 1.0 s") go to stderr, so a pipe only ever carries results. The exit code is `0` for success, `1` for a failure and `2` for a command typed wrong.
+
+```bash
+tk list --status todo --json | jq -r '.[].title'
+tk login < key.txt        # no prompt: the key comes from stdin
+```
+
+### Where the key is kept
+
+In `~/.tk/config.json`, readable only by you: mode `0600`, or on Windows, where that mode does nothing, an access list with your account as its only entry. The file is made private before the key is written into it, and a key the server refuses is never saved. The server's address is stored next to the key and the two are used together, so a key is never sent to another server; plain `http://` is accepted only for this computer.
+
+`--key <key>` works too, with a warning: the shell keeps it in its history. An OS keychain would also encrypt the key at rest and could ask before a program reads it. With a file, any program running as you can read it. I kept the file because it needs no native dependency; a key can be limited to the scopes it needs and revoked in one click.
+
+### When something goes wrong: retries
+
+| What happened | What `tk` does |
+| --- | --- |
+| `429` | Waits what `Retry-After` says, then tries again. Never earlier than asked. |
+| `5xx` | Waits up to 1, 2, then 4 seconds. The wait doubles to give the server room, and half of it is random (jitter), so that clients that failed together do not all come back together. A longer `Retry-After` is respected. |
+| No connection, or it dropped | The same waits. |
+| `401` | Fails at once: "your key is wrong or revoked, run tk login". |
+| Any other `4xx` | Fails at once. Asking again cannot fix it. |
+
+At most 4 attempts, and none starts more than 2 minutes after the first. Then it fails, says how often it tried, and gives the request id to look up in the logs.
+
+**A `POST` that might have landed.** If the connection drops after `tk add` sent its request, the task may or may not exist, and repeating the request blindly could add it twice. So `tk` sends an [`Idempotency-Key`](#creating-a-task-safely-idempotency-key) with each new task and the same key on every retry, and the server adds it once. The retry code itself refuses to repeat a `POST` without a key unless the server cannot have acted on it (a `429`, or no connection was ever made). If every attempt fails, `tk add` says that the task may exist: running the command again is a new task with a new key, so check `tk list` first. `GET`, `PATCH` and `DELETE` end the same however often they arrive. For `rm` that needs one more rule: if an answer was lost and the retry gets a `404`, the first attempt worked.
+
+### Rough edges in my own API, found by using it
+
+1. **Search was not in the API. Fixed in the API.** Semantic search worked in the browser at `/tasks/search`, but `/api/v1/tasks/search` was a `404`. Nothing in the docs said so, and I only noticed when `tk search` had nothing to call. No client can work around a missing endpoint, and the handler was already shared with the browser, so the fix was to let the path through and put it behind `tasks:read`, the rate limits and the API's error format.
+2. **A key cannot ask who it is. Worked around in the client.** `tk whoami` wants to say "this is your key *Laptop*", but no endpoint describes the calling key. The closest is `/api/v1/usage`, which lists *all* the account's keys, so `tk` picks the one with the same last four characters, and names none if two match. It is good enough for a label, and a new endpoint is a promise to keep for as long as `/api/v1` exists, so I would not add one for this alone. It does not stretch further: the client cannot show the key's scopes or expiry. The first feature that needs those is the reason to add `GET /api/v1/key`.
+
+A third one, creating a task being unsafe to retry, could only be fixed on both sides: that is the `Idempotency-Key` above.
+
+### How it is built
+
+[`client.ts`](cli/client.ts) is the typed client library, the only file that knows the base URL, the auth header and the API's shapes. [`retry.ts`](cli/retry.ts) decides when to try again, [`config.ts`](cli/config.ts) keeps the key, and [`main.ts`](cli/main.ts) has the commands. The tests ([`tests/cli.test.ts`](tests/cli.test.ts)) use a real HTTP server on this computer that misbehaves on request, with a fake clock, so a 30-second wait takes no time. A few run against the real API code instead, because a fake server only proves what I already believe about the API: one drives `tk add` into the real rate limiter, and one saves the task but loses the answer, then checks that the retry left one task.
 
 ## Scheduling reminders
 
