@@ -10,7 +10,7 @@ Render’s Free plan can take about a minute to wake after 15 minutes without tr
 
 ## Architecture
 
-A task tracker for people (browser, session cookie) and programs (API key), built over 14 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
+A task tracker for people (browser, session cookie) and programs (API key), built over 15 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
 
 ```mermaid
 flowchart LR
@@ -36,7 +36,7 @@ flowchart LR
 
 | Store | Holds | Why this one |
 | --- | --- | --- |
-| **PostgreSQL** (Neon; SQLite locally and in most tests) | Users, sessions, tasks and their vectors (pgvector), API keys and usage, rate limit buckets, the `jobs` queue, the activity outbox, idempotency keys, `error_events` | The source of truth. Transactions are what make "task + event + job, all or nothing" possible, so the queue and the outbox live here, next to the data they describe. `FOR UPDATE SKIP LOCKED` makes it a safe work queue for several workers. pgvector ranks search results inside the database instead of loading every vector. Rate limits live here so they survive restarts and are shared by every instance. |
+| **PostgreSQL** (Neon; SQLite locally and in most tests) | Users, sessions, tasks and their vectors (pgvector), API keys and usage, rate limit buckets, the `jobs` queue, the activity outbox, idempotency keys, share links (hashed), `error_events` | The source of truth. Transactions are what make "task + event + job, all or nothing" possible, so the queue and the outbox live here, next to the data they describe. `FOR UPDATE SKIP LOCKED` makes it a safe work queue for several workers. pgvector ranks search results inside the database instead of loading every vector. Rate limits live here so they survive restarts and are shared by every instance. |
 | **MongoDB** (Atlas) | The activity feed: one document per change, with a snapshot of the task | An append-only, per-user history that is read newest first and expires by itself (TTL index), with documents whose shape varies by event. It is not trusted with anything the app cannot lose: the outbox in PostgreSQL is the record until the copy is done. |
 | **In memory** (each API process) | The task list cache (30 s, per user), Smart Add drafts, WebSocket connections and their sequence numbers, the login attempt limiter, `/metrics` counters | Things that are cheap to lose: a restart only means a cache miss, a reconnect, or a counter starting at 0. All of it is per process, which is exactly what has to change with a second instance (below). |
 | **The model in each process** | The embedding model (a 23 MB download; with it loaded in both processes the container used about 350 MB) | The API embeds search text and the worker embeds tasks, locally, with no paid API and no data leaving the service. |
@@ -67,7 +67,7 @@ MongoDB being down is deliberately not on the list: task writes never touch it, 
 3. **Fewer database round trips per API request.** After Day 12's fix, each `/api/v1` request still makes four short trips one after another (address bucket, key lookup, key bucket, usage count). Measure first, then fold them into one statement, then size the pool from data. That raises what each instance can do, which only matters once item 1 lets the instances exist.
 4. **One copy of the embedding model:** a small embedding service, or a hosted embeddings API, instead of a copy in every process.
 
-The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [CLI](#cli), [load testing](#load-testing), [observability](#observability).
+The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [CLI](#cli), [share links](#share-links), [load testing](#load-testing), [observability](#observability).
 
 ## Run it locally
 
@@ -99,6 +99,7 @@ The image uses Node.js 24 on Debian slim and runs as the unprivileged `node` use
 | --- | --- |
 | `HOST` | Address Node listens on. Defaults to `127.0.0.1` locally and `0.0.0.0` in Docker. |
 | `PORT` | Port Node listens on. Defaults to `8000` and can be set by the host. |
+| `PUBLIC_URL` | The site's address in [share links](#share-links), such as `https://tracker.example.com`. Unset: the address the request came to, which is right on Render. |
 | `DATABASE_URL` | PostgreSQL connection URL. Set it privately in Render to use hosted storage. |
 | `TASKS_DB_PATH` | SQLite file path. Docker defaults to `/app/data/tasks.sqlite`. |
 | `TASKS_CACHE` | Set to `0` to disable the task list cache. The cache is on by default. |
@@ -225,6 +226,8 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | `POST` | `/tasks/parse` | Send `{text}` and get a suggested `{title, description}`. Add `?multiple=true` to get `{tasks: [...]}`. |
 | `GET` | `/notifications` | List the signed-in user's notifications. |
 | `GET` | `/activity` | List the signed-in user's activity, newest first. Add `?limit=` (up to 50) and `?before=<next_before>` for older pages. Returns `503` if the feed is off or MongoDB is unreachable. |
+| `POST`, `GET`, `DELETE` | `/tasks/{id}/share` | Share a task read-only by link, see its link, or revoke it. See [Share links](#share-links). |
+| `GET` | `/shared/{token}` | The read-only page of a shared task. No account needed. |
 | `GET` | `/tasks/search?q=` | Rank the signed-in user's tasks by meaning. Returns `200` with scores, or `503` if the model is unavailable. |
 | `GET` | `/tasks` | List tasks in ID order. Returns `200` with an array. |
 | `GET` | `/tasks/{id}` | Read one task. Returns `200` with the task. |
@@ -294,8 +297,8 @@ Each key has one or both of these scopes. Give a key only what it needs: a dashb
 
 | Scope | Allows |
 | --- | --- |
-| `tasks:read` | `GET` and `HEAD` on `/api/v1/tasks`, `/api/v1/tasks/search` and `/api/v1/tasks/{id}` |
-| `tasks:write` | `POST`, `PUT`, `PATCH` and `DELETE` on `/api/v1/tasks` and `/api/v1/tasks/{id}` |
+| `tasks:read` | `GET` and `HEAD` on `/api/v1/tasks`, `/api/v1/tasks/search`, `/api/v1/tasks/shares`, `/api/v1/tasks/{id}` and `/api/v1/tasks/{id}/share` |
+| `tasks:write` | `POST`, `PUT`, `PATCH` and `DELETE` on `/api/v1/tasks`, `/api/v1/tasks/{id}` and `/api/v1/tasks/{id}/share` |
 
 `GET /api/v1/usage` needs no scope: any working key can read its owner's usage. Calling a route without its scope returns `403` with the code `missing_scope`. Scopes are checked on the server for every request.
 
@@ -555,6 +558,57 @@ A third one, creating a task being unsafe to retry, could only be fixed on both 
 ### How it is built
 
 [`client.ts`](cli/client.ts) is the typed client library, the only file that knows the base URL, the auth header and the API's shapes. [`retry.ts`](cli/retry.ts) decides when to try again, [`config.ts`](cli/config.ts) keeps the key, and [`main.ts`](cli/main.ts) has the commands. The tests ([`tests/cli.test.ts`](tests/cli.test.ts)) use a real HTTP server on this computer that misbehaves on request, with a fake clock, so a 30-second wait takes no time. A few run against the real API code instead, because a fake server only proves what I already believe about the API: one drives `tk add` into the real rate limiter, and one saves the task but loses the answer, then checks that the retry left one task.
+
+## Share links
+
+A task can be shared read-only with anyone, no account needed. Choose **Share** on a task, send the link, and the person who opens it sees the title, description, status and creation date on a plain page with nothing to edit and no way to reach anything else. **Stop sharing** kills the link at once; otherwise it expires after 7 days.
+
+### What a capability URL is
+
+The link is the credential. `https://…/shared/vJ4TYn9dJfXK…` contains 32 random bytes (43 characters of base64url), and having those characters is the only thing the page checks: no account, no cookie, no password. That makes it a *capability URL*: holding it grants the ability, like a physical key, and anyone who holds it has the same ability. It is how "anyone with the link" works in document and file sharing, and how presigned download URLs work.
+
+It is safe only because it cannot be guessed. 2^256 possible tokens means trying a billion a second would still take longer than the universe has existed to find one by chance, and the rate limit allows each address 10 tries at once, then one a second, anyway.
+
+### Why the token is stored only as a hash
+
+The server stores a SHA-256 hash of the token, never the token, exactly like [API keys](#how-it-is-built-and-why). It matters *more* here than for a password, not less: a URL is a secret with no second factor, so anyone who reads a stored token can open the task directly. With hashes, a leaked database backup, a SQL injection or a curious admin gets strings that open nothing, because the hash cannot be turned back into the URL. A fast hash is enough because the token is random: there is no dictionary of likely tokens to try, unlike passwords, which need slow bcrypt. A test dumps every table after sharing and checks that the raw token appears nowhere.
+
+The price is that the link exists in exactly one place: the answer to **Share**. The server cannot show it again. The browser that made it keeps a copy (in `localStorage`), so **Copy link** works there after a reload; on another device the task shows as shared, with a **New link** button that replaces it. One task has at most one live link, so making a new one revokes the old.
+
+### Expiry and revocation
+
+Both are checked on every request against the database row, so they take effect on the very next request. Expiry is the safety net for links people forget about (7 days by default; `expires_in` chooses from a minute to 30 days). Revocation is for "I sent that to the wrong person". Deleting the task deletes its links too.
+
+A stateless alternative is a signed token: the URL carries the task id and expiry plus an HMAC signature, and the server checks the signature with no database row. That saves a lookup and a table, but loses exactly what the row gives: **revocation**. A signed link is valid until it expires, whatever the owner does, unless the server keeps a list of revoked links, which is a database row again. It would also lose the view counter. For a link that may go to the wrong person, being able to take it back is worth one indexed lookup.
+
+### What the page does, and does not, give away
+
+- Every failure is the same plain `404 Not found`: unknown, malformed, expired, revoked, or a deleted task. The answer never says which, so it cannot be used to check which tokens exist or used to.
+- The page shows four fields of one task: no id, no owner, no other tasks. It has no script, form or link, and a Content Security Policy that allows nothing but its own inline style.
+- The token opens that page and nothing else. It is not a session or an API key: as a cookie or a bearer token it is a `401`, and every method but `GET` and `HEAD` is a `405`.
+- `Cache-Control: no-store`, so no browser, proxy or CDN keeps a copy after the link is revoked. `X-Robots-Tag: noindex` and a robots meta tag, so a search engine that finds a leaked link does not list it.
+- It is the one route strangers can reach, so it is rate limited twice: per address first (10 at once, then one a second), then per link (20 at once, then 2 a second), so a link posted somewhere busy cannot be used to hammer the server from many addresses. Both reuse the API's token bucket table.
+- The owner sees how often the link was opened, which says whether anyone has.
+
+### The risk I am accepting
+
+**Whoever has the link can open it, and a link travels further than people think.** The person you send it to can forward it, and it then works for whoever they sent it to, with nothing to tell the two apart. Along the way it is written down in places I do not control: browser history and synced tabs, chat apps that fetch the page to show a preview (which also counts as a view), email scanners, and the access logs of every proxy it passes through, including Render's, which record the full URL. My own logs do not: the route is logged as `/shared/:token`, and a test checks that the token never appears. The page sets `Referrer-Policy: no-referrer`, so even if a link is ever added to it, the URL is not passed on to the next site.
+
+That is the trade the feature makes: no account for the viewer, in exchange for "the link is the password". It is limited by what is shared (one task, read-only), by expiry and by revocation. For anything that must reach only one named person, an account is the right tool, not a link.
+
+### The routes
+
+The owner's routes work with the session cookie and with API keys (`tasks:write` to share or stop, `tasks:read` to look), at `/tasks/...` and `/api/v1/tasks/...`.
+
+| Method | Path | Does |
+| --- | --- | --- |
+| `POST` | `/tasks/{id}/share` | Make a link. Optional body `{"expires_in": seconds}`, from `60` to `2592000` (30 days); 7 days without one. Returns `201` with `url`, shown only this once, `expires_at` and `views`. Revokes the task's previous link. |
+| `GET` | `/tasks/{id}/share` | The live link's `created_at`, `expires_at`, `views` and `last_viewed_at`, never the URL. `404` with code `not_shared` if there is none. |
+| `DELETE` | `/tasks/{id}/share` | Revoke the link. `204`, also when there was none. |
+| `GET` | `/tasks/shares` | Your live links, one per shared task. |
+| `GET` | `/shared/{token}` | The read-only page, for anyone. `/shared/{token}.json` returns the same fields as JSON. |
+
+Another person's task is a `404`, the same as a task that does not exist. Links use `PUBLIC_URL` as their address when it is set, and the request's address otherwise.
 
 ## Scheduling reminders
 
