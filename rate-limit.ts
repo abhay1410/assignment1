@@ -177,8 +177,30 @@ function addressBucketName(address: string) {
   return "ip:" + createHash("sha256").update(address).digest("hex");
 }
 
-export async function chargeAddress(database: TaskDatabase, address: string, nowMs: number, policy = addressRateLimitPolicy) {
-  const values = [addressBucketName(address), nowMs, policy.capacity, policy.refillPerSecond];
+export function chargeAddress(database: TaskDatabase, address: string, nowMs: number, policy = addressRateLimitPolicy) {
+  return chargeBucket(database, addressBucketName(address), nowMs, policy);
+}
+
+// ---- Share links: the one route strangers can reach ------------------------------------------
+// GET /shared/{token} needs no account, so two buckets guard it. Per address, checked first, so
+// guessing tokens costs a token from the guesser's own bucket (and guessing 2^256 tokens is
+// hopeless anyway). Per link, so a link posted somewhere busy cannot be used to hammer the server
+// from many addresses. Both refill within 10 s, like the address bucket, which is what the
+// janitor below assumes when it deletes buckets untouched for that long.
+export const shareAddressRateLimitPolicy: RateLimitPolicy = { capacity: 10, refillPerSecond: 1 };
+export const shareLinkRateLimitPolicy: RateLimitPolicy = { capacity: 20, refillPerSecond: 2 };
+
+export function chargeShareAddress(database: TaskDatabase, address: string, nowMs: number, policy = shareAddressRateLimitPolicy) {
+  return chargeBucket(database, "share-" + addressBucketName(address), nowMs, policy);
+}
+
+export function chargeShareLink(database: TaskDatabase, shareId: number, nowMs: number, policy = shareLinkRateLimitPolicy) {
+  return chargeBucket(database, `share:${shareId}`, nowMs, policy);
+}
+
+/** Takes a token from the named bucket in rate_limit_buckets, making the bucket on first use. */
+async function chargeBucket(database: TaskDatabase, name: string, nowMs: number, policy: RateLimitPolicy) {
+  const values = [name, nowMs, policy.capacity, policy.refillPerSecond];
   const available = availableNow("rate_limit_buckets.tokens", "rate_limit_buckets.updated_ms");
   // One statement: a first request from an address makes its bucket (full, minus this request);
   // later ones refill and take a token, only WHERE one is available.

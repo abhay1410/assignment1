@@ -5,6 +5,7 @@ import { activityOutboxSchema } from "./activity-outbox.ts";
 import { apiKeySchema } from "./api-keys.ts";
 import { errorLogSchema } from "./error-log.ts";
 import { idempotencySchema } from "./idempotency.ts";
+import { shareSchema } from "./share-links.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase } from "./database.ts";
 import { postgresEmbeddingBackfill, postgresEmbeddingSchema } from "./embedding-schema.ts";
 import { embeddingDimensions } from "./embeddings.ts";
@@ -49,6 +50,7 @@ const schema = [
   ...apiKeySchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
   ...errorLogSchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
   ...idempotencySchema,
+  ...shareSchema("INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY"),
   ...postgresReminderTriggers,
   ...postgresEmbeddingSchema,
 ];

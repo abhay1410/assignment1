@@ -81,6 +81,7 @@
           <div class="task-results">
             <p id="loading" class="loading" role="status" hidden>Loading tasks…</p>
             <p id="action-error" class="error" role="alert" hidden></p>
+            <p id="action-status" class="action-status" role="status" hidden></p>
             <div id="list-problem" class="list-problem" hidden>
               <p id="list-error" class="error" role="alert"></p>
               <button id="retry" class="text-button" type="button">Try again</button>
@@ -104,11 +105,25 @@
           <div class="task-labels">
             <span class="status-label"></span>
             <span class="ai-badge" title="Suggested by Groq" hidden>AI</span>
+            <span class="share-badge" hidden>Shared</span>
           </div>
           <h3 class="task-title"></h3>
           <p class="task-description"></p>
+          <div class="share-panel" hidden>
+            <p class="share-state"></p>
+            <div class="share-link">
+              <input class="share-url" type="text" readonly aria-label="Share link">
+              <button class="text-button" type="button" data-action="copy-link">Copy link</button>
+            </div>
+            <p class="share-note">The link is shown only in the browser that made it. Make a new one to copy it here; the old link stops working.</p>
+            <div class="share-buttons">
+              <button class="text-button new-link-button" type="button" data-action="share">New link</button>
+              <button class="text-button delete-button" type="button" data-action="stop-sharing">Stop sharing</button>
+            </div>
+          </div>
         </div>
         <div class="task-actions">
+          <button class="text-button share-button" type="button" data-action="share">Share</button>
           <button class="complete-button text-button" type="button" data-action="complete">Mark done</button>
           <button class="delete-button text-button" type="button" data-action="delete">Delete</button>
         </div>

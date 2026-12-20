@@ -24,6 +24,7 @@ const empty = document.querySelector("#empty");
 const listProblem = document.querySelector("#list-problem");
 const listError = document.querySelector("#list-error");
 const actionError = document.querySelector("#action-error");
+const actionStatus = document.querySelector("#action-status");
 const accountEmail = document.querySelector("#account-email");
 const accountError = document.querySelector("#account-error");
 const signOutButton = document.querySelector("#sign-out");
@@ -37,6 +38,85 @@ let redirectingToLogin = false;
 let taskSocket;
 let reconnectTimer;
 let reconnectDelay = 1000;
+
+// ---- Share links -------------------------------------------------------------
+// The server keeps only a hash of each link's token, so the link itself exists in exactly one
+// place: the answer to "share". This browser keeps a copy of the links it made, so Copy works
+// after a reload; another browser sees that the task is shared, but not the link.
+let shares = new Map(); // task id -> { expires_at, views, ... }, from GET /tasks/shares
+const shareLinkStore = "tracker.shareLinks";
+
+function savedShareLinks() {
+  try {
+    return JSON.parse(localStorage.getItem(shareLinkStore) ?? "{}") ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function saveShareLink(taskId, link) {
+  const links = savedShareLinks();
+  if (link) links[taskId] = link;
+  else delete links[taskId];
+  localStorage.setItem(shareLinkStore, JSON.stringify(links));
+}
+
+/** The saved link, only if it is the one that is live now (the same expiry). */
+function shareLinkFor(taskId) {
+  const share = shares.get(taskId);
+  const saved = savedShareLinks()[taskId];
+  return share && saved?.expires_at === share.expires_at ? saved.url : undefined;
+}
+
+/** Forget saved links whose share has ended: revoked elsewhere, expired, or the task deleted. */
+function pruneShareLinks() {
+  const links = savedShareLinks();
+  for (const taskId of Object.keys(links)) {
+    if (shares.get(Number(taskId))?.expires_at !== links[taskId].expires_at) delete links[taskId];
+  }
+  localStorage.setItem(shareLinkStore, JSON.stringify(links));
+}
+
+const shareDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+
+function renderShare(card, title) {
+  const taskId = Number(card.dataset.id);
+  const share = shares.get(taskId);
+  const panel = card.querySelector(".share-panel");
+  card.toggleAttribute("data-shared", Boolean(share));
+  card.querySelector(".share-badge").hidden = !share;
+  panel.hidden = !share;
+  if (!share) return;
+  const opened = share.views === 0 ? "not opened yet" : `opened ${share.views} time${share.views === 1 ? "" : "s"}`;
+  card.querySelector(".share-state").textContent =
+    `Anyone with the link can view this task until ${shareDate.format(new Date(share.expires_at))}. Link ${opened}.`;
+  const url = shareLinkFor(taskId);
+  card.querySelector(".share-link").hidden = !url;
+  card.querySelector(".share-note").hidden = Boolean(url);
+  card.querySelector(".share-url").value = url ?? "";
+  card.querySelector(".new-link-button").hidden = Boolean(url);
+  card.querySelector("[data-action=copy-link]").setAttribute("aria-label", `Copy link: ${title}`);
+  card.querySelector("[data-action=stop-sharing]").setAttribute("aria-label", `Stop sharing: ${title}`);
+}
+
+async function loadShares(signal) {
+  const rows = await requestApi("/tasks/shares", { signal });
+  shares = new Map(rows.map((share) => [share.task_id, share]));
+  pruneShareLinks();
+}
+
+async function copyShareLink(card) {
+  const input = card.querySelector(".share-url");
+  try {
+    await navigator.clipboard.writeText(input.value);
+  } catch {
+    // No clipboard access (an old browser, or permission refused): select it for Ctrl+C.
+    input.select();
+    showMessage(actionStatus, "Press Ctrl+C to copy the selected link.");
+    return;
+  }
+  showMessage(actionStatus, "Link copied.");
+}
 
 function returnToLogin() {
   if (redirectingToLogin) return;
@@ -114,9 +194,10 @@ function renderTaskCard(task, card = template.content.firstElementChild.cloneNod
   const description = card.querySelector(".task-description");
   description.textContent = task.description ?? "";
   description.hidden = !description.textContent;
-  for (const button of card.querySelectorAll("button")) {
+  for (const button of card.querySelectorAll(".task-actions button, .new-link-button")) {
     button.setAttribute("aria-label", `${button.textContent}: ${task.title}`);
   }
+  renderShare(card, task.title);
   updateTaskButtons(card);
   return card;
 }
@@ -165,7 +246,10 @@ async function loadTasks({ clearList = false } = {}) {
 
   const query = activeStatus ? `?${new URLSearchParams({ status: activeStatus })}` : "";
   try {
-    const tasks = await requestApi(`/tasks${query}`, { signal: controller.signal });
+    const [tasks] = await Promise.all([
+      requestApi(`/tasks${query}`, { signal: controller.signal }),
+      loadShares(controller.signal),
+    ]);
     if (!controller.signal.aborted && !redirectingToLogin) {
       renderTasks(tasks);
       // A change can arrive while the HTTP snapshot is on its way.
@@ -372,23 +456,52 @@ list.addEventListener("click", async (event) => {
   const button = event.target.closest("button[data-action]");
   if (!button || mutating) return;
 
-  const { id } = button.closest("li").dataset;
-  const deleting = button.dataset.action === "delete";
+  const card = button.closest("li");
+  const { id } = card.dataset;
+  const { action } = button.dataset;
   const restoreFocus = document.activeElement === button;
   showMessage(actionError);
+  showMessage(actionStatus);
+  if (action === "copy-link") {
+    await copyShareLink(card);
+    return;
+  }
+  // Buttons are disabled while busy and cannot take focus until it ends, so focus moves after.
+  let focusAfter;
   setMutating(true);
   try {
+    if (action === "share") {
+      const share = await requestApi(`/tasks/${id}/share`, { method: "POST" });
+      saveShareLink(id, { url: share.url, expires_at: share.expires_at });
+      shares.set(Number(id), share);
+      renderShare(card, card.querySelector(".task-title").textContent);
+      showMessage(actionStatus, "Share link ready. Anyone you send it to can view this task, without an account.");
+      focusAfter = card.querySelector("[data-action=copy-link]");
+      return;
+    }
+    if (action === "stop-sharing") {
+      await requestApi(`/tasks/${id}/share`, { method: "DELETE" });
+      saveShareLink(id, null);
+      shares.delete(Number(id));
+      renderShare(card, card.querySelector(".task-title").textContent);
+      showMessage(actionStatus, "Stopped sharing. The link no longer works.");
+      focusAfter = card.querySelector(".share-button");
+      return;
+    }
+    const deleting = action === "delete";
     await requestApi(`/tasks/${id}`, deleting ? { method: "DELETE" } : {
       method: "PATCH",
       body: { status: "done" },
     });
     await loadTasks();
   } catch (error) {
-    const action = deleting ? "delete task" : "mark task done";
-    showMessage(actionError, `Could not ${action}. ${error.message}`);
+    const verbs = { share: "share task", "stop-sharing": "stop sharing", delete: "delete task", complete: "mark task done" };
+    showMessage(actionError, `Could not ${verbs[action]}. ${error.message}`);
   } finally {
     setMutating(false);
-    if (restoreFocus && document.activeElement === document.body) {
+    if (focusAfter) {
+      focusAfter.focus();
+    } else if (restoreFocus && document.activeElement === document.body) {
       (button.isConnected && !button.disabled ? button : tasksHeading).focus();
     }
   }
