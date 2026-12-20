@@ -294,8 +294,8 @@ Each key has one or both of these scopes. Give a key only what it needs: a dashb
 
 | Scope | Allows |
 | --- | --- |
-| `tasks:read` | `GET` and `HEAD` on `/api/v1/tasks` and `/api/v1/tasks/{id}` |
-| `tasks:write` | `POST`, `PUT`, `PATCH` and `DELETE` on the same paths |
+| `tasks:read` | `GET` and `HEAD` on `/api/v1/tasks`, `/api/v1/tasks/search` and `/api/v1/tasks/{id}` |
+| `tasks:write` | `POST`, `PUT`, `PATCH` and `DELETE` on `/api/v1/tasks` and `/api/v1/tasks/{id}` |
 
 `GET /api/v1/usage` needs no scope: any working key can read its owner's usage. Calling a route without its scope returns `403` with the code `missing_scope`. Scopes are checked on the server for every request.
 
@@ -323,6 +323,7 @@ A task looks like this:
 | `PUT` | `/api/v1/tasks/{id}` | Replace the editable fields. | `200` and the task |
 | `PATCH` | `/api/v1/tasks/{id}` | Change only the fields you send. | `200` and the task |
 | `DELETE` | `/api/v1/tasks/{id}` | Delete the task. | `204` and no body |
+| `GET` | `/api/v1/tasks/search?q=` | Rank your tasks by [meaning](#semantic-search). `q` is 1 to 500 characters; optional `?limit=`, 10 by default and at most 50. | `200`, `results` with a `score` each, and `not_embedded`: tasks too new to be searched. `503` with `Retry-After` if the language model is unavailable. |
 
 Create a task:
 

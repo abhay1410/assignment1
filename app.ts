@@ -64,7 +64,7 @@ const knownRoutes = new Set([
   ...frontendFiles.keys(), "/ws", "/healthz", "/readyz", "/metrics", "/admin/errors",
   "/auth/signup", "/auth/login", "/auth/me", "/auth/logout", "/activity", "/notifications",
   "/tasks", "/tasks/search", "/tasks/parse", "/tasks/:id",
-  "/api/keys", "/api/keys/:id", "/api/keys/:id/rotate", "/api/v1/tasks", "/api/v1/tasks/:id", "/api/v1/usage",
+  "/api/keys", "/api/keys/:id", "/api/keys/:id/rotate", "/api/v1/tasks", "/api/v1/tasks/search", "/api/v1/tasks/:id", "/api/v1/usage",
 ]);
 
 export function routeOf(path: string) {
@@ -815,7 +815,7 @@ export function createTaskServer(
         // Day 11's name for it, kept for API clients; same value as X-Request-Id.
         response.setHeader("Request-Id", requestContext.getStore()?.requestId ?? randomUUID());
         const apiPath = path.slice("/api/v1".length);
-        if (apiPath !== "/tasks" && apiPath !== "/usage" && !/^\/tasks\/[1-9]\d*$/.test(apiPath)) {
+        if (apiPath !== "/tasks" && apiPath !== "/tasks/search" && apiPath !== "/usage" && !/^\/tasks\/[1-9]\d*$/.test(apiPath)) {
           sendJson(response, 404, { error: `No such endpoint: ${request.method} ${path}` });
           return;
         }

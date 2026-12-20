@@ -2,8 +2,9 @@
 // tests can call it directly. Results go to stdout; everything else goes to stderr.
 
 import { parseArgs, type ParseArgsConfig } from "node:util";
-import { ApiError, createClient } from "./client.ts";
+import { ApiError, createClient, taskStatuses, type TaskStatus } from "./client.ts";
 import { configPath, loadConfig, saveConfig } from "./config.ts";
+import { formatTable, oneLine } from "./table.ts";
 
 export const exitCodes = { success: 0, failure: 1, usage: 2 } as const;
 
@@ -65,17 +66,120 @@ Options:
     options: { json: { type: "boolean" } },
     async run({ values, positionals }, io) {
       expectArguments(positionals, 0);
-      const { url, key } = savedConfig(io);
+      const { baseUrl: url, key } = savedLogin(io);
       const { name, matches } = await identify(url, key);
       const requests = matches.length === 1 ? matches[0].total : null;
       if (values.json) {
-        io.stdout(`${JSON.stringify({
+        printJson(io, {
           url, key_name: matches.length === 1 ? matches[0].name : null, key_hint: key.slice(-4), requests_last_7_days: requests,
-        })}\n`);
+        });
         return;
       }
       io.stdout(`Your key works: ${name}, on ${url}.\n`);
       if (requests !== null) io.stdout(`${requests} request${requests === 1 ? "" : "s"} in the last 7 days.\n`);
+    },
+  },
+  list: {
+    summary: "List your tasks",
+    help: `Usage: tk list [--status <status>] [--json]
+
+Options:
+  --status <status>  Only tasks that are todo, in_progress or done
+  --json             Print JSON, for scripts
+  -h, --help         Show this help
+
+Examples:
+  tk list --status todo
+  tk list --json | jq -r '.[].title'`,
+    options: { status: { type: "string" }, json: { type: "boolean" } },
+    async run({ values, positionals }, io) {
+      expectArguments(positionals, 0);
+      const status = values.status as string | undefined;
+      if (status !== undefined && !isTaskStatus(status)) throw new UsageError(`--status must be ${taskStatuses.join(", ")}; got "${status}"`);
+      const tasks = await createClient(savedLogin(io)).listTasks(status);
+      if (values.json) return printJson(io, tasks);
+      if (tasks.length === 0) return io.stderr("No tasks.\n");
+      io.stdout(formatTable(["ID", "STATUS", "CREATED", "TITLE"],
+        tasks.map((task) => [task.id, task.status, task.created_at.slice(0, 10), task.title])));
+    },
+  },
+  add: {
+    summary: "Add a task",
+    help: `Usage: tk add "<title>" [-d <description>] [--json]
+
+Options:
+  -d, --description <text>  Add a description
+  --json                    Print the new task as JSON
+  -h, --help                Show this help
+
+Example:
+  tk add "Renew passport" -d "Photos first"`,
+    options: { description: { type: "string", short: "d" }, json: { type: "boolean" } },
+    async run({ values, positionals }, io) {
+      const title = oneArgument(positionals, "a title");
+      const task = await createClient(savedLogin(io)).addTask({ title, description: values.description as string | undefined });
+      if (values.json) return printJson(io, task);
+      io.stdout(`Added task ${task.id}: ${oneLine(task.title)}\n`);
+    },
+  },
+  done: {
+    summary: "Mark a task as done",
+    help: `Usage: tk done <id> [--json]
+
+Options:
+  --json      Print the updated task as JSON
+  -h, --help  Show this help
+
+Example:
+  tk done 12`,
+    options: { json: { type: "boolean" } },
+    async run({ values, positionals }, io) {
+      const id = readId(positionals);
+      const task = await createClient(savedLogin(io)).updateTask(id, { status: "done" });
+      if (values.json) return printJson(io, task);
+      io.stdout(`Done: ${task.id}: ${oneLine(task.title)}\n`);
+    },
+  },
+  rm: {
+    summary: "Delete a task for good",
+    help: `Usage: tk rm <id>
+
+Deletes the task at once. There is no undo.
+
+Options:
+  -h, --help  Show this help`,
+    options: {},
+    async run({ positionals }, io) {
+      const id = readId(positionals);
+      await createClient(savedLogin(io)).deleteTask(id);
+      io.stdout(`Deleted task ${id}.\n`);
+    },
+  },
+  search: {
+    summary: "Find tasks by meaning, not exact words",
+    help: `Usage: tk search "<query>" [--json]
+
+Lists up to 10 tasks, closest in meaning first. A score near 1 is a close match. Every task gets
+a score, so the last ones can be unrelated.
+
+Options:
+  --json      Print JSON, for scripts
+  -h, --help  Show this help
+
+Example:
+  tk search "fix the sink"`,
+    options: { json: { type: "boolean" } },
+    async run({ values, positionals }, io) {
+      const query = oneArgument(positionals, "what to search for");
+      const found = await createClient(savedLogin(io)).searchTasks(query);
+      if (values.json) return printJson(io, found);
+      // Leaving tasks out silently would look like "no match", so say it; on stderr, beside the table.
+      if (found.not_embedded > 0) {
+        io.stderr(`Note: ${found.not_embedded} task${found.not_embedded === 1 ? " is" : "s are"} not indexed yet, so not searched.\n`);
+      }
+      if (found.results.length === 0) return io.stderr("No tasks found.\n");
+      io.stdout(formatTable(["ID", "SCORE", "STATUS", "TITLE"],
+        found.results.map((task) => [task.id, task.score.toFixed(2), task.status, task.title])));
     },
   },
 };
@@ -91,11 +195,14 @@ async function identify(url: string, key: string) {
   return { matches, name: matches.length === 1 ? `key "${matches[0].name}" (ends in ${hint})` : `the key ending in ${hint}` };
 }
 
-function savedConfig(io: Io) {
+function savedLogin(io: Io) {
   const config = loadConfig(configPath(io.env));
   if (!config) throw new Error("You are not logged in. Run tk login.");
-  return config;
+  return { baseUrl: config.url, key: config.key };
 }
+
+const printJson = (io: Io, value: unknown) => io.stdout(`${JSON.stringify(value)}\n`);
+const isTaskStatus = (value: string): value is TaskStatus => (taskStatuses as readonly string[]).includes(value);
 
 function cleanKey(text: string) {
   // Terminals can wrap a paste in escape codes; those and outer spaces are never part of a key.
@@ -119,6 +226,20 @@ function readUrl(text: string) {
 
 function expectArguments(positionals: string[], count: number) {
   if (positionals.length > count) throw new UsageError(`Unexpected argument: ${positionals[count]}`);
+}
+
+function oneArgument(positionals: string[], what: string) {
+  if (positionals.length === 0 || !positionals[0].trim()) throw new UsageError(`Give ${what}`);
+  if (positionals.length > 1) throw new UsageError(`Put ${what} in quotes: "${positionals.join(" ")}"`);
+  return positionals[0];
+}
+
+function readId(positionals: string[]) {
+  if (positionals.length === 0) throw new UsageError("Give the task's id; tk list shows them");
+  expectArguments(positionals, 1);
+  const id = Number(positionals[0]);
+  if (!/^[1-9]\d*$/.test(positionals[0]) || !Number.isSafeInteger(id)) throw new UsageError(`"${positionals[0]}" is not a task id`);
+  return id;
 }
 
 const generalHelp = `tk: your tasks from the command line

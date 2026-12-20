@@ -7,19 +7,33 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { saveConfig } from "../cli/config.ts";
 import { run } from "../cli/main.ts";
+import { useSqliteDatabase } from "../database.ts";
+import { createEmbeddingQueue } from "../embedding-queue.ts";
+import { processNextEmbedding } from "../embedding-worker.ts";
 import { startApiServer } from "./api-helpers.ts";
+import { createFakeEmbedder } from "./fake-embedder.ts";
 
 const key = `tk_live_${"a".repeat(39)}WXYZ`;
 const usage = { object: "usage", from: "2030-01-01", to: "2030-01-07", keys: [{ id: 1, name: "Laptop", key_hint: "WXYZ", total: 7, days: [] }] };
 
-type Seen = { method: string; url: string; authorization?: string };
+type Seen = { method: string; url: string; authorization?: string; body?: unknown };
+
+const tasks = [
+  { id: 1, title: "Renew passport", description: "Photos first", status: "todo", created_at: "2030-01-01T09:00:00.000Z" },
+  { id: 12, title: "Line one\nline two \x1b[31mred", description: null, status: "in_progress", created_at: "2030-01-02T09:00:00.000Z" },
+];
 
 /** A real HTTP server on this computer whose answers the test decides. */
 async function fakeServer(t: TestContext, answer: (request: IncomingMessage, response: ServerResponse) => void) {
   const requests: Seen[] = [];
-  const server = createServer((request, response) => {
-    requests.push({ method: request.method!, url: request.url!, authorization: request.headers.authorization });
+  const server = createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) text += chunk;
+    requests.push({
+      method: request.method!, url: request.url!, authorization: request.headers.authorization, ...(text ? { body: JSON.parse(text) } : {}),
+    });
     answer(request, response);
   });
   t.after(() => { server.closeAllConnections(); server.close(); });
@@ -40,6 +54,7 @@ function computer(t: TestContext, typedKey = key) {
   return {
     env,
     configFile: join(env.TK_CONFIG_DIR, "config.json"),
+    logIn: (url: string) => saveConfig(join(env.TK_CONFIG_DIR, "config.json"), { url, key: typedKey }),
     async tk(...argv: string[]) {
       let out = "", err = "";
       const code = await run(argv, {
@@ -117,14 +132,16 @@ test("Something that is not a key never reaches the network", async (t) => {
 
 test("Usage mistakes exit 2, help exits 0, and a misplaced key is not repeated", async (t) => {
   const { tk } = computer(t);
-  for (const argv of [[], ["nope"], ["whoami", "--nope"], ["whoami", "extra"], ["login", "--url", "http://example.com"], ["login", "--url", "x"]]) {
+  for (const argv of [[], ["nope"], ["whoami", "--nope"], ["whoami", "extra"], ["login", "--url", "http://example.com"], ["login", "--url", "x"],
+    ["list", "--status", "nope"], ["list", "extra"], ["add"], ["add", " "], ["add", "buy", "milk"], ["done"], ["done", "x"], ["done", "0"],
+    ["rm"], ["rm", "1", "2"], ["search"]]) {
     const result = await tk(...argv);
     assert.equal(result.code, 2, argv.join(" "));
     assert.equal(result.out, "");
     assert.notEqual(result.err, "");
   }
   assert.ok(!(await tk("login", key)).err.includes(key));
-  for (const argv of [["--help"], ["help"], ["login", "--help"], ["whoami", "-h"]]) {
+  for (const argv of [["--help"], ["help"], ["login", "--help"], ["whoami", "-h"], ["list", "-h"], ["add", "-h"], ["done", "-h"], ["rm", "-h"], ["search", "-h"]]) {
     const result = await tk(...argv);
     assert.equal(result.code, 0);
     assert.match(result.out, /Usage: tk/);
@@ -149,6 +166,90 @@ test("Clear failures: not logged in, damaged config, no server, a web page inste
   const closed = await tk("login", "--url", "http://127.0.0.1:1");
   assert.equal(closed.code, 1);
   assert.match(closed.err, /Could not reach http:\/\/127\.0\.0\.1:1/);
+});
+
+test("tk list prints a table, or with --json exactly what the API sent", async (t) => {
+  const server = await fakeServer(t, (request, response) => json(response, 200, request.url!.includes("done") ? [] : tasks));
+  const { tk, logIn } = computer(t);
+  logIn(server.url);
+
+  const table = await tk("list");
+  assert.equal(table.err, "");
+  assert.equal(table.out, [
+    "ID  STATUS       CREATED     TITLE",
+    "1   todo         2030-01-01  Renew passport",
+    "12  in_progress  2030-01-02  Line one line two  [31mred", // one line, and the colour code is dead
+    "",
+  ].join("\n"));
+
+  const raw = await tk("list", "--json");
+  assert.deepEqual(JSON.parse(raw.out), tasks);
+
+  // Nothing found: stdout stays clean for the next program, and JSON is still JSON.
+  assert.deepEqual(await tk("list", "--status", "done"), { code: 0, out: "", err: "No tasks.\n" });
+  assert.deepEqual(await tk("list", "--status", "done", "--json"), { code: 0, out: "[]\n", err: "" });
+  assert.equal(server.requests.at(-1)!.url, "/api/v1/tasks?status=done");
+});
+
+test("add, done, rm and search send what the API expects", async (t) => {
+  const server = await fakeServer(t, (request, response) => {
+    if (request.method === "DELETE") return response.writeHead(204).end();
+    if (request.method === "GET") return json(response, 200, { query: "q", results: [{ ...tasks[0], score: 0.456 }], not_embedded: 2, index_failed: 0 });
+    json(response, request.method === "POST" ? 201 : 200, tasks[0]);
+  });
+  const { tk, logIn } = computer(t);
+  logIn(server.url);
+
+  assert.equal((await tk("add", "Renew passport", "-d", "Photos first")).out, "Added task 1: Renew passport\n");
+  assert.equal((await tk("add", "No description")).code, 0);
+  assert.equal((await tk("done", "1")).out, "Done: 1: Renew passport\n");
+  assert.equal((await tk("rm", "1")).out, "Deleted task 1.\n");
+  const found = await tk("search", "travel & papers?");
+  assert.equal(found.out, "ID  SCORE  STATUS  TITLE\n1   0.46   todo    Renew passport\n");
+  assert.match(found.err, /2 tasks are not indexed yet/);
+
+  assert.deepEqual(server.requests.map(({ method, url, body }) => [method, url, body]), [
+    ["POST", "/api/v1/tasks", { title: "Renew passport", description: "Photos first" }],
+    ["POST", "/api/v1/tasks", { title: "No description" }],
+    ["PATCH", "/api/v1/tasks/1", { status: "done" }],
+    ["DELETE", "/api/v1/tasks/1", undefined],
+    ["GET", "/api/v1/tasks/search?q=travel+%26+papers%3F", undefined],
+  ]);
+});
+
+test("Against the real API: add, list, search, done, rm, and the errors on the way", async (t) => {
+  const embedder = createFakeEmbedder();
+  const { baseUrl, signIn, sqlite } = await startApiServer(t, undefined, undefined, { embedder });
+  const person = signIn("cli@example.test");
+  const { tk, logIn } = computer(t, (await person.mintKey()).key);
+  logIn(baseUrl);
+
+  const added = JSON.parse((await tk("add", "Call the plumber", "-d", "Kitchen", "--json")).out);
+  await tk("add", "Buy milk");
+  const stranger = signIn("stranger@example.test");
+  await stranger.call("POST", "/tasks", { title: "Fix the sink" }); // a better match, but not ours
+  assert.match((await tk("search", "fix the sink")).err, /2 tasks are not indexed yet/);
+
+  // The worker's part: embed every waiting task.
+  const queue = createEmbeddingQueue(useSqliteDatabase(sqlite), () => Date.now() + 5_000);
+  while (await processNextEmbedding(queue, embedder, { info() {}, error() {} }));
+  const found = JSON.parse((await tk("search", "fix the sink", "--json")).out);
+  assert.deepEqual(found.results.map((task: { title: string }) => task.title), ["Call the plumber", "Buy milk"]);
+
+  assert.equal((await tk("done", String(added.id))).code, 0);
+  const done = JSON.parse((await tk("list", "--status", "done", "--json")).out);
+  assert.deepEqual(done, [{ ...added, status: "done" }]);
+
+  assert.equal((await tk("rm", String(added.id))).code, 0);
+  const again = await tk("rm", String(added.id));
+  assert.deepEqual([again.code, again.out], [1, ""]);
+  assert.match(again.err, /not found.*status 404, request /i);
+
+  // A read-only key can search but not add.
+  const reader = computer(t, (await person.mintKey({ name: "Reader", scopes: ["tasks:read"] })).key);
+  reader.logIn(baseUrl);
+  assert.equal((await reader.tk("search", "milk")).code, 0);
+  assert.match((await reader.tk("add", "x")).err, /tasks:write scope.*status 403/);
 });
 
 test("Against the real API: login and whoami, then a revoked key", async (t) => {

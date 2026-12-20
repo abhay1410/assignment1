@@ -132,7 +132,9 @@ test("The session cookie works on /api/v1 too, and errors use the public format"
 
   const invalid = await expectError(await alice.call("POST", "/api/v1/tasks", { title: "" }), 422, "invalid_request_error");
   assert.match(invalid.error.message, /Title/);
-  await expectError(await alice.call("GET", "/api/v1/tasks/search?q=x"), 404, "not_found_error");
+  // This server has no model, so search is there but answers 503, in the public format too.
+  await expectError(await alice.call("GET", "/api/v1/tasks/search?q=x"), 503, "api_error");
+  await expectError(await alice.call("POST", "/api/v1/tasks/parse", { text: "x" }), 404, "not_found_error");
   await expectError(await alice.call("GET", "/api/v1/users"), 404, "not_found_error");
   // The UI's own routes keep their simple format.
   const { request_id, ...uiError } = await (await alice.call("POST", "/tasks", { title: "" })).json();

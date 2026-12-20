@@ -26,6 +26,29 @@ export class NetworkError extends Error {
   }
 }
 
+export const taskStatuses = ["todo", "in_progress", "done"] as const;
+export type TaskStatus = (typeof taskStatuses)[number];
+
+export interface Task {
+  id: number;
+  title: string;
+  description: string | null;
+  status: TaskStatus;
+  created_at: string;
+  remind_at?: string;
+  source?: "smart_add";
+}
+
+export interface SearchResults {
+  query: string;
+  /** Best match first. */
+  results: (Pick<Task, "id" | "title" | "description" | "status"> & { score: number })[];
+  /** Tasks the search could not consider yet, because they are still being indexed. */
+  not_embedded: number;
+  /** How many of those failed to index and are waiting to be tried again. */
+  index_failed: number;
+}
+
 export interface KeyUsage {
   id: number;
   name: string;
@@ -83,6 +106,12 @@ export function createClient({ baseUrl, key, timeoutMs = 90_000 }: ClientOptions
   return {
     /** Needs no scope, so it works for any valid key. */
     usage: () => request<Usage>("GET", "/usage"),
+    listTasks: (status?: TaskStatus) => request<Task[]>("GET", `/tasks${status ? `?status=${status}` : ""}`),
+    addTask: (task: { title: string; description?: string }) => request<Task>("POST", "/tasks", task),
+    updateTask: (id: number, changes: Partial<Pick<Task, "title" | "description" | "status">>) =>
+      request<Task>("PATCH", `/tasks/${id}`, changes),
+    deleteTask: (id: number) => request<void>("DELETE", `/tasks/${id}`),
+    searchTasks: (query: string) => request<SearchResults>("GET", `/tasks/search?${new URLSearchParams({ q: query })}`),
   };
 }
 
