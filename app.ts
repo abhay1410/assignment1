@@ -7,7 +7,12 @@ import { errorRecorder, listErrors } from "./error-log.ts";
 import { createMetrics } from "./metrics.ts";
 import { checkReadiness } from "./readiness.ts";
 import { createAccountStore, createLoginRateLimiter, loginInput, signupInput } from "./accounts.ts";
-import { addressRateLimitPolicy, chargeAddress, chargeApiKey, clientAddress, rateLimitPolicy, type RateLimitPolicy } from "./rate-limit.ts";
+import {
+  addressRateLimitPolicy, chargeAddress, chargeApiKey, chargeShareAddress, chargeShareLink, clientAddress, rateLimitPolicy, type RateLimitPolicy,
+} from "./rate-limit.ts";
+import {
+  createShareLinks, defaultShareSeconds, isShareToken, maxShareSeconds, minShareSeconds, renderSharedTask, sharedPageHeaders,
+} from "./share-links.ts";
 import { apiScopes, createApiKeyStore, createKeyInput, KeyInputError, type ApiCaller } from "./api-keys.ts";
 import { insertOutboxEvent } from "./activity-outbox.ts";
 import type { DatabaseRow, SqlValue, TaskDatabase, TaskTransaction } from "./database.ts";
@@ -64,11 +69,14 @@ const frontendFiles = new Map([
 const knownRoutes = new Set([
   ...frontendFiles.keys(), "/ws", "/healthz", "/readyz", "/metrics", "/admin/errors",
   "/auth/signup", "/auth/login", "/auth/me", "/auth/logout", "/activity", "/notifications",
-  "/tasks", "/tasks/search", "/tasks/parse", "/tasks/:id",
+  "/tasks", "/tasks/search", "/tasks/parse", "/tasks/:id", "/tasks/:id/share", "/tasks/shares", "/shared/:token",
   "/api/keys", "/api/keys/:id", "/api/keys/:id/rotate", "/api/v1/tasks", "/api/v1/tasks/search", "/api/v1/tasks/:id", "/api/v1/usage",
+  "/api/v1/tasks/:id/share", "/api/v1/tasks/shares",
 ]);
 
 export function routeOf(path: string) {
+  // A share link's token is its credential: it must never reach a log line or a metric label.
+  if (path.startsWith("/shared/")) return "/shared/:token";
   const route = path.replace(/\/[1-9]\d{0,15}(?=\/|$)/g, "/:id");
   return knownRoutes.has(route) ? route : "unmatched";
 }
@@ -316,7 +324,7 @@ export function createTaskServer(
   secureCookies = false,
   {
     cacheEnabled = true, heartbeatMs, embedder, activity, now = Date.now, trustProxyHops = 0,
-    keyRateLimit = rateLimitPolicy, addressRateLimit = addressRateLimitPolicy, log: baseLog = rootLogger, adminToken, maxJobDelaySeconds,
+    keyRateLimit = rateLimitPolicy, addressRateLimit = addressRateLimitPolicy, log: baseLog = rootLogger, adminToken, maxJobDelaySeconds, publicUrl,
   }: {
     cacheEnabled?: boolean; heartbeatMs?: number; embedder?: Embedder; activity?: ActivityStore;
     /** The clock for API keys (expiry, rate limits). Tests pass their own. */
@@ -331,6 +339,8 @@ export function createTaskServer(
     adminToken?: string;
     /** /readyz reports the worker as behind when a due job has waited longer than this. */
     maxJobDelaySeconds?: number;
+    /** The site's address for share links, such as https://example.com. Unset: from the request's Host. */
+    publicUrl?: string;
   } = {},
 ) {
   // This app's errors also go to its database's error_events table (error-log.ts).
@@ -339,6 +349,7 @@ export function createTaskServer(
   const metrics = createMetrics({ database, activity, now });
   const accounts = createAccountStore(database);
   const apiKeys = createApiKeyStore(database, now, keyRateLimit);
+  const shareLinks = createShareLinks(database, now);
   const loginRetryAfter = createLoginRateLimiter();
   const sessions = createSessionStore(database, secureCookies, (sessionHash) => taskSockets.closeSession(sessionHash));
   /** The signed-in user, if any; also noted for this request's log lines. */
@@ -586,6 +597,10 @@ export function createTaskServer(
         await sendErrorLog(request, response, target);
         return;
       }
+      if (path.startsWith("/shared/")) {
+        await sendSharedTask(request, response, path.slice("/shared/".length));
+        return;
+      }
       if (path === "/auth/signup" || path === "/auth/login") {
         response.setHeader("Cache-Control", "no-store");
         if (request.method !== "POST") {
@@ -816,7 +831,8 @@ export function createTaskServer(
         // Day 11's name for it, kept for API clients; same value as X-Request-Id.
         response.setHeader("Request-Id", requestContext.getStore()?.requestId ?? randomUUID());
         const apiPath = path.slice("/api/v1".length);
-        if (apiPath !== "/tasks" && apiPath !== "/tasks/search" && apiPath !== "/usage" && !/^\/tasks\/[1-9]\d*$/.test(apiPath)) {
+        if (apiPath !== "/tasks" && apiPath !== "/tasks/search" && apiPath !== "/tasks/shares" && apiPath !== "/usage" &&
+          !/^\/tasks\/[1-9]\d*(\/share)?$/.test(apiPath)) {
           sendJson(response, 404, { error: `No such endpoint: ${request.method} ${path}` });
           return;
         }
@@ -1035,6 +1051,20 @@ export function createTaskServer(
         return;
       }
 
+      if (path === "/tasks/shares") {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+        sendJson(response, 200, await shareLinks.list(userId));
+        return;
+      }
+      const sharePath = /^\/tasks\/([1-9]\d{0,15})\/share$/.exec(path);
+      if (sharePath) {
+        await handleShare(request, response, userId, Number(sharePath[1]));
+        return;
+      }
+
       const taskPath = /^\/tasks\/([1-9]\d*)$/.exec(path);
       if (!taskPath) {
         sendJson(response, 404, { error: "Route not found" });
@@ -1122,6 +1152,94 @@ export function createTaskServer(
         sendJson(response, 500, { error: "Could not handle request" });
       }
     }
+  }
+
+  // ---- Share links: POST, GET and DELETE /tasks/{id}/share, for the task's owner ----
+  async function handleShare(request: IncomingMessage, response: ServerResponse, userId: number, taskId: number) {
+    switch (request.method) {
+      case "POST": {
+        let seconds = defaultShareSeconds;
+        // The body is optional: no body means the default expiry.
+        const hasBody = Number(request.headers["content-length"] ?? 0) > 0 || request.headers["transfer-encoding"] !== undefined;
+        if (hasBody) {
+          const body = await readJsonObject(request, response);
+          if (!body) return;
+          const { expires_in: expiresIn, ...rest } = body;
+          if (Object.keys(rest).length > 0 || (expiresIn !== undefined &&
+            !(Number.isSafeInteger(expiresIn) && Number(expiresIn) >= minShareSeconds && Number(expiresIn) <= maxShareSeconds))) {
+            sendJson(response, 422, { error: `Send only expires_in: whole seconds from ${minShareSeconds} to ${maxShareSeconds} (30 days).` });
+            return;
+          }
+          if (expiresIn !== undefined) seconds = Number(expiresIn);
+        }
+        const share = await shareLinks.create(userId, taskId, seconds);
+        if (!share) {
+          sendJson(response, 404, taskNotFound);
+          return;
+        }
+        const { token, ...status } = share;
+        // The only time the link exists outside the person's hands: it is not stored, so it cannot be shown again.
+        sendJson(response, 201, { url: `${siteAddress(request)}/shared/${token}`, ...status });
+        return;
+      }
+      case "HEAD":
+      case "GET": {
+        const found = await shareLinks.status(userId, taskId);
+        if (!found) sendJson(response, 404, taskNotFound);
+        else if (!found.share) sendJson(response, 404, { error: "This task has no live share link.", code: "not_shared" });
+        else sendJson(response, 200, found.share);
+        return;
+      }
+      case "DELETE": {
+        if (!(await shareLinks.revoke(userId, taskId))) {
+          sendJson(response, 404, taskNotFound);
+          return;
+        }
+        response.statusCode = 204;
+        response.end();
+        return;
+      }
+      default:
+        sendMethodNotAllowed(response, "GET, HEAD, POST, DELETE");
+    }
+  }
+
+  function siteAddress(request: IncomingMessage) {
+    if (publicUrl) return publicUrl.replace(/\/+$/, "");
+    // On Render secureCookies is on, and the site is HTTPS; locally it is plain HTTP.
+    return `${secureCookies ? "https" : "http"}://${request.headers.host ?? "localhost"}`;
+  }
+
+  // ---- GET /shared/{token}: the read-only page, for anyone with the link ----
+  // No account and no cookie: the token is the credential. Every failure, from a malformed token
+  // to a revoked link, is the same plain 404, so the answer never hints at which tokens exist.
+  async function sendSharedTask(request: IncomingMessage, response: ServerResponse, rest: string) {
+    const json = rest.endsWith(".json");
+    const token = json ? rest.slice(0, -".json".length) : rest;
+    const answer = (status: number, body: string, type = "text/plain; charset=utf-8") => {
+      for (const [name, value] of Object.entries(sharedPageHeaders)) response.setHeader(name, value);
+      response.setHeader("Content-Type", type);
+      response.statusCode = status;
+      response.end(request.method === "HEAD" ? undefined : body);
+    };
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      response.setHeader("Allow", "GET, HEAD");
+      return answer(405, "Method not allowed\n");
+    }
+    const tooMany = (retryAfterSeconds: number) => {
+      response.setHeader("Retry-After", retryAfterSeconds);
+      answer(429, "Too many requests. Try again shortly.\n");
+    };
+    const byAddress = await chargeShareAddress(database, clientAddress(request, trustProxyHops), now());
+    if (!byAddress.allowed) return tooMany(byAddress.retryAfterSeconds);
+    const shareId = isShareToken(token) ? await shareLinks.find(token) : undefined;
+    if (shareId === undefined) return answer(404, "Not found\n");
+    const byLink = await chargeShareLink(database, shareId, now());
+    if (!byLink.allowed) return tooMany(byLink.retryAfterSeconds);
+    const task = await shareLinks.open(shareId);
+    if (!task) return answer(404, "Not found\n");
+    if (json) answer(200, JSON.stringify(task), "application/json");
+    else answer(200, renderSharedTask(task), "text/html; charset=utf-8");
   }
 
   server.once("close", detachErrorLog);
