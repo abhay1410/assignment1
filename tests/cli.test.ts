@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { saveConfig } from "../cli/config.ts";
-import { ApiError } from "../cli/client.ts";
+import { ApiError, NetworkError } from "../cli/client.ts";
 import { run } from "../cli/main.ts";
 import { withRetries } from "../cli/retry.ts";
 import { useSqliteDatabase } from "../database.ts";
@@ -20,7 +20,7 @@ import { createFakeEmbedder } from "./fake-embedder.ts";
 const key = `tk_live_${"a".repeat(39)}WXYZ`;
 const usage = { object: "usage", from: "2030-01-01", to: "2030-01-07", keys: [{ id: 1, name: "Laptop", key_hint: "WXYZ", total: 7, days: [] }] };
 
-type Seen = { method: string; url: string; authorization?: string; body?: unknown };
+type Seen = { method: string; url: string; authorization?: string; idempotencyKey?: string; body?: unknown };
 
 const tasks = [
   { id: 1, title: "Renew passport", description: "Photos first", status: "todo", created_at: "2030-01-01T09:00:00.000Z" },
@@ -35,6 +35,7 @@ async function fakeServer(t: TestContext, answer: (request: IncomingMessage, res
     for await (const chunk of request) text += chunk;
     requests.push({
       method: request.method!, url: request.url!, authorization: request.headers.authorization, ...(text ? { body: JSON.parse(text) } : {}),
+      ...(request.headers["idempotency-key"] ? { idempotencyKey: String(request.headers["idempotency-key"]) } : {}),
     });
     answer(request, response);
   });
@@ -385,14 +386,60 @@ test("401 and other 4xx fail at once, with zero retries", async (t) => {
   }
 });
 
-test("A POST that may have landed is never repeated, and the error says so", async (t) => {
-  for (const failure of [500, "drop"] as const) {
-    const { tk, waits, requests } = await against(t, failure, 201);
-    const result = await tk("add", "x");
-    assert.equal(result.code, 1);
-    assert.match(result.err, /may have been added anyway.*Check with tk list/);
-    assert.deepEqual([waits, requests.length], [[], 1], String(failure));
+test("tk add retries with the same Idempotency-Key, and a new add gets a new one", async (t) => {
+  const { tk, requests } = await against(t, 500, "drop", 201);
+  assert.equal((await tk("add", "x")).code, 0);
+  assert.equal((await tk("add", "x")).code, 0);
+  const keys = requests.map((request) => request.idempotencyKey);
+  assert.match(keys[0]!, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(keys.slice(0, 3), [keys[0], keys[0], keys[0]]);
+  assert.notEqual(keys[3], keys[0]);
+
+  // When it has to give up, it says what is not known.
+  const down = await against(t, 500);
+  assert.match((await down.tk("add", "x")).err, /Gave up after 4 attempts\. The task may have been added anyway/);
+  const refused = await against(t, 422);
+  assert.doesNotMatch((await refused.tk("add", "x")).err, /may have been added/);
+});
+
+test("Without a key, a POST that may have landed is never repeated", async () => {
+  for (const error of [new ApiError(500, "down"), new NetworkError("lost", undefined, false)]) {
+    let sent = 0;
+    const timing = { now: () => 0, random: () => 0, sleep: async () => {} };
+    await assert.rejects(withRetries(async () => { sent++; throw error; }, { repeatable: false, timing }), error);
+    assert.deepEqual([sent, error.mayHaveLanded], [1, true]);
   }
+});
+
+test("Against the real API: the task is saved, the answer is lost, and the retry does not add it twice", async (t) => {
+  const { baseUrl, signIn } = await startApiServer(t);
+  let lost = 0;
+  // Stands between tk and the API, passes everything on, and loses the first two answers.
+  const proxy = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const { authorization, "content-type": type, "idempotency-key": idempotencyKey } = request.headers;
+    const answer = await fetch(baseUrl + request.url, {
+      method: request.method, body: chunks.length ? Buffer.concat(chunks) : undefined,
+      headers: { Authorization: authorization!, ...(type ? { "Content-Type": type } : {}), ...(idempotencyKey ? { "Idempotency-Key": String(idempotencyKey) } : {}) },
+    });
+    const body = await answer.text();
+    if (request.method === "POST" && lost < 2) {
+      assert.equal(answer.status, 201, "the API did its part");
+      lost++;
+      return void request.socket.destroy();
+    }
+    response.writeHead(answer.status, { "Content-Type": "application/json" }).end(body);
+  }).listen(0, "127.0.0.1");
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+  await once(proxy, "listening");
+
+  const { tk, logIn, waits } = computer(t, (await signIn("cli@example.test").mintKey()).key);
+  logIn(`http://127.0.0.1:${(proxy.address() as { port: number }).port}`);
+  const added = JSON.parse((await tk("add", "Buy milk", "--json")).out);
+  assert.equal(lost, 2);
+  assert.equal(waits.length, 2);
+  assert.deepEqual(JSON.parse((await tk("list", "--json")).out), [added]);
 });
 
 test("With no connection at all, even a POST is tried again: the server never saw it", async (t) => {

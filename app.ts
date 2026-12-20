@@ -22,6 +22,7 @@ import {
   withinTimeout,
 } from "./activity.ts";
 import { EmbeddingUnavailableError, type Embedder } from "./embeddings.ts";
+import { createOnce, isIdempotencyKey, type Once } from "./idempotency.ts";
 import { searchTasks } from "./semantic-search.ts";
 import { createSessionStore } from "./sessions.ts";
 import { createTaskListCache, type TaskListQuery } from "./task-list-cache.ts";
@@ -954,14 +955,32 @@ export function createTaskServer(
           return;
         }
 
-        const task = await database.withTransaction(async (tx) => {
-          const [row] = await tx.query(insertTask, [userId, input.title, input.description, input.status, 0, input.remindAt ?? null]);
-          const created = formatCreatedTask(row);
-          // The event needs the new task's id, which only exists after the INSERT above.
-          await addActivityToOutbox(tx, { action: "created", userId, taskId: Number(created.id), task: taskSnapshot(created) });
-          return created;
+        const idempotencyKey = request.headers["idempotency-key"];
+        if (idempotencyKey !== undefined && !(typeof idempotencyKey === "string" && isIdempotencyKey(idempotencyKey))) {
+          sendJson(response, 422, { error: "Idempotency-Key must be 1 to 255 visible ASCII characters, such as a UUID.", code: "invalid_idempotency_key" });
+          return;
+        }
+
+        const result = await database.withTransaction(async (tx): Promise<Once<Record<string, unknown>>> => {
+          const create = async () => {
+            const [row] = await tx.query(insertTask, [userId, input.title, input.description, input.status, 0, input.remindAt ?? null]);
+            const created = formatCreatedTask(row);
+            // The event needs the new task's id, which only exists after the INSERT above.
+            await addActivityToOutbox(tx, { action: "created", userId, taskId: Number(created.id), task: taskSnapshot(created) });
+            return created;
+          };
+          return idempotencyKey === undefined
+            ? { outcome: "created", value: await create() }
+            : createOnce(tx, { userId, key: idempotencyKey, request: input, nowMs: now() }, create);
         });
-        recordTaskChanges(userId, "created", [task]);
+        if (result.outcome === "mismatch") {
+          sendJson(response, 422, { error: "This Idempotency-Key was already used for a different request.", code: "idempotency_key_reused" });
+          return;
+        }
+        const task = result.value;
+        // A replay changed nothing, so there is nothing to tell the open tabs about.
+        if (result.outcome === "created") recordTaskChanges(userId, "created", [task]);
+        else response.setHeader("Idempotent-Replayed", "true");
         response.setHeader("Location", `${apiCaller ? "/api/v1" : ""}/tasks/${task.id}`);
         sendJson(response, 201, task);
         return;

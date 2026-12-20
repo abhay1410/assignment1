@@ -359,6 +359,26 @@ curl -X DELETE https://abhay1410-task-tracker.onrender.com/api/v1/tasks/1 \
 
 Request bodies must be JSON with `Content-Type: application/json`, at most 64 KiB. The field rules are the same as for the browser's `/tasks` routes, described in [Endpoints](#endpoints).
 
+#### Creating a task safely: `Idempotency-Key`
+
+If the connection drops before you get the answer to a `POST`, you cannot tell whether the task was created. Send an `Idempotency-Key` header and you do not need to know: repeat the request with the same key, and you get the original answer instead of a second task.
+
+```bash
+curl https://abhay1410-task-tracker.onrender.com/api/v1/tasks \
+  -H "Authorization: Bearer $TRACKER_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: 5f0c1c9e-3a51-4c55-9d0e-0d6a0f8f5b11" \
+  -d '{"title":"Renew passport"}'
+```
+
+- Make a new random UUID for each task you want to create, and reuse it only to retry that request. Keys are 1 to 255 visible ASCII characters.
+- A repeated request answers `201` with the original task, as it was when created, and the header `Idempotent-Replayed: true`.
+- Keys belong to your account, not to one API key, and are remembered for 24 hours.
+- The same key with a different body is a `422` with the code `idempotency_key_reused`.
+- Only successes are remembered. After an error, the retry runs as if it were the first.
+
+How it works: the key, the task and the saved answer are written in one transaction ([`idempotency.ts`](idempotency.ts)), so a crash cannot leave one without the others. Two copies arriving together are settled by the table's primary key: the second waits for the first to finish, then replays its answer.
+
 ### Usage
 
 `GET /api/v1/usage` returns how many requests each of your keys made on each of the last 7 days (UTC, today included). Every day is listed, with `0` for quiet days, so you can chart it directly.
@@ -426,7 +446,7 @@ The API uses ordinary HTTP status codes. `2xx` means it worked, `4xx` means some
 | `403` | `permission_error` | The key lacks the scope this route needs. Code: `missing_scope`. |
 | `404` | `not_found_error` | No such task, or it belongs to another account (the API does not say which), or no such endpoint. |
 | `405` | `invalid_request_error` | The method is not supported here. The `Allow` header lists the ones that are. |
-| `422` | `invalid_request_error` | A field is wrong, for example an empty `title`. |
+| `422` | `invalid_request_error` | A field is wrong, for example an empty `title`. Codes for the [`Idempotency-Key`](#creating-a-task-safely-idempotency-key) header: `invalid_idempotency_key`, `idempotency_key_reused`. |
 | `429` | `rate_limit_error` | Too many requests. Codes: `rate_limited`, `ip_rate_limited`. |
 | `5xx` | `api_error` | Something went wrong on our side. Retry later. |
 

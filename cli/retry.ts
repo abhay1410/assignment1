@@ -2,13 +2,15 @@
 //
 //   429            wait what Retry-After says, then try again. The request was refused before it
 //                  did anything, so this is safe for every method.
-//   5xx            wait longer each time, with jitter. Not for a POST: see below.
-//   network error  the same. A connection that was never made is safe for a POST too.
+//   5xx            wait longer each time, with jitter.
+//   network error  the same.
 //   anything else  never: a wrong key or a bad title will not fix itself.
 //
 // The POST problem: when the answer to "add this task" is lost, the task may or may not be
-// there, and asking again could add it twice. So such a POST is not repeated, and the error says
-// what is not known. GET, PATCH and DELETE give the same end result however often they arrive.
+// there, and asking again could add it twice. GET, PATCH and DELETE give the same end result
+// however often they arrive; a POST does only if it carries an Idempotency-Key, which lets the
+// server recognise the repeat. The client sends one with every POST it makes. Without one, a
+// request that may have landed is never repeated.
 
 import { ApiError, NetworkError } from "./client.ts";
 
@@ -42,7 +44,7 @@ export interface Retry {
 }
 
 export interface RetryOptions {
-  /** True when sending the same request twice ends the same as sending it once. */
+  /** True when sending the same request twice ends the same as sending it once (see above). */
   repeatable: boolean;
   timing: Timing;
   onRetry?: (retry: Retry) => void;
@@ -60,14 +62,10 @@ export async function withRetries<T>(send: (mayHaveLanded: boolean) => Promise<T
       error.attempts = attempt;
       const busy = error instanceof ApiError && error.status === 429;
       const temporary = busy || error instanceof NetworkError || error.status >= 500;
-      if (!temporary) throw error;
-
-      const landed = !busy && !(error instanceof NetworkError && error.neverConnected);
+      const landed = temporary && !busy && !(error instanceof NetworkError && error.neverConnected);
       mayHaveLanded ||= landed;
-      if (landed && !repeatable) {
-        error.outcomeUnknown = true;
-        throw error;
-      }
+      error.mayHaveLanded = mayHaveLanded;
+      if (!temporary || (landed && !repeatable)) throw error;
       const waitMs = waitBefore(error, attempt, timing);
       if (attempt >= retryPolicy.maxAttempts || timing.now() + waitMs - start > retryPolicy.maxTotalMs) throw error;
       onRetry?.({ error, waitMs, attempt: attempt + 1 });

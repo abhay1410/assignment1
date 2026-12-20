@@ -1,14 +1,15 @@
 // The typed client for /api/v1. The only module that knows the base URL, the auth header and
 // what the API's answers look like; the commands call methods and get typed values or an error.
 
+import { randomUUID } from "node:crypto";
 import { readRetryAfter, realTiming, withRetries, type Retry, type Timing } from "./retry.ts";
 
 /** What both kinds of failure can say once the retries are over. */
 class RequestError extends Error {
   /** How many times the request was sent. */
   attempts = 1;
-  /** True when the change may have been made although no success arrived. */
-  outcomeUnknown = false;
+  /** True when any attempt may have reached the server and been carried out, although no success came back. */
+  mayHaveLanded = false;
 }
 
 /** The API answered, and the answer was an error. */
@@ -95,11 +96,12 @@ export interface ClientOptions {
 export type Client = ReturnType<typeof createClient>;
 
 export function createClient({ baseUrl, key, timeoutMs = 90_000, timing = realTiming, onRetry }: ClientOptions) {
-  const request = <T>(method: string, path: string, body?: object) =>
-    withRetries<T>((mayHaveLanded) => send(method, path, body, mayHaveLanded), { repeatable: method !== "POST", timing, onRetry });
+  const request = <T>(method: string, path: string, body?: object, idempotencyKey?: string) =>
+    withRetries<T>((mayHaveLanded) => send(method, path, body, idempotencyKey, mayHaveLanded),
+      { repeatable: method !== "POST" || idempotencyKey !== undefined, timing, onRetry });
 
   /** One attempt. */
-  async function send<T>(method: string, path: string, body: object | undefined, mayHaveLanded: boolean): Promise<T> {
+  async function send<T>(method: string, path: string, body: object | undefined, idempotencyKey: string | undefined, mayHaveLanded: boolean): Promise<T> {
     let response: Response;
     let text: string;
     try {
@@ -109,6 +111,7 @@ export function createClient({ baseUrl, key, timeoutMs = 90_000, timing = realTi
           Authorization: `Bearer ${key}`,
           Accept: "application/json",
           ...(body ? { "Content-Type": "application/json" } : {}),
+          ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
         },
         body: body && JSON.stringify(body),
         redirect: "manual", // the API never redirects, so a redirect means the URL is wrong
@@ -133,7 +136,8 @@ export function createClient({ baseUrl, key, timeoutMs = 90_000, timing = realTi
     /** Needs no scope, so it works for any valid key. */
     usage: () => request<Usage>("GET", "/usage"),
     listTasks: (status?: TaskStatus) => request<Task[]>("GET", `/tasks${status ? `?status=${status}` : ""}`),
-    addTask: (task: { title: string; description?: string }) => request<Task>("POST", "/tasks", task),
+    /** One key per call, the same on every retry of it: the server adds the task once. */
+    addTask: (task: { title: string; description?: string }) => request<Task>("POST", "/tasks", task, randomUUID()),
     updateTask: (id: number, changes: Partial<Pick<Task, "title" | "description" | "status">>) =>
       request<Task>("PATCH", `/tasks/${id}`, changes),
     deleteTask: (id: number) => request<void>("DELETE", `/tasks/${id}`),

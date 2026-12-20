@@ -8,6 +8,7 @@ import { createReminderQueue } from "./reminder-queue.ts";
 import { runRateLimitJanitor } from "./rate-limit.ts";
 import { runReminderWorker } from "./reminder-worker.ts";
 import { errorRecorder, runErrorLogJanitor } from "./error-log.ts";
+import { runIdempotencyJanitor } from "./idempotency.ts";
 import { logger } from "./log.ts";
 
 const shutdown = new AbortController();
@@ -32,6 +33,7 @@ try {
       activity && runActivityRelay(createOutboxQueue(database), activity.store, shutdown.signal),
       runRateLimitJanitor(database, shutdown.signal),
       runErrorLogJanitor(database, shutdown.signal),
+      runIdempotencyJanitor(database, shutdown.signal),
     ]);
   } finally {
     detachErrorLog();

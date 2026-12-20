@@ -290,7 +290,8 @@ export async function run(argv: string[], io: Io): Promise<number> {
       io.stderr(hideKeys(`tk ${name}: ${error.message}\nRun tk ${name} --help for how to use it.\n`));
       return exitCodes.usage;
     }
-    io.stderr(hideKeys(`tk ${name}: ${explain(error)}\n`));
+    const unsure = name === "add" && (error instanceof ApiError || error instanceof NetworkError) && error.mayHaveLanded;
+    io.stderr(hideKeys(`tk ${name}: ${explain(error)}${unsure ? " The task may have been added anyway: check with tk list before adding it again." : ""}\n`));
     return exitCodes.failure;
   }
 }
@@ -315,10 +316,7 @@ function explain(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-function explainAttempts({ attempts, outcomeUnknown }: ApiError | NetworkError) {
-  return (attempts > 1 ? ` Gave up after ${attempts} attempts.` : "") +
-    (outcomeUnknown ? " The task may have been added anyway, so this was not tried again. Check with tk list first." : "");
-}
+const explainAttempts = ({ attempts }: ApiError | NetworkError) => (attempts > 1 ? ` Gave up after ${attempts} attempts.` : "");
 
 /** A key pasted in the wrong place must not be repeated in an error message. */
 const hideKeys = (text: string) => text.replace(/tk_live_[A-Za-z0-9_-]+/g, "tk_live_[hidden]");
