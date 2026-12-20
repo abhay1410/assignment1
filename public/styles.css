@@ -304,6 +304,24 @@ textarea { resize: vertical; }
 [data-status="in_progress"] .status-label { color: #744b08; background: #fff1cf; }
 [data-status="done"] .status-label { color: #176446; background: #e3f5eb; }
 .ai-badge { color: var(--primary); background: #eee9ff; }
+.share-badge {
+  display: inline-block;
+  padding: .075rem .5rem;
+  border-radius: 1rem;
+  color: #0b5b74;
+  background: #ddf3fa;
+  font-size: .8125rem;
+  font-weight: 650;
+}
+.share-panel { margin-top: .625rem; padding: .625rem .75rem; border-radius: .625rem; background: #f6f9fc; }
+.share-panel[hidden], .share-link[hidden], .share-note[hidden] { display: none; }
+.share-state, .share-note { margin: 0 0 .5rem; color: var(--muted); font-size: .875rem; }
+.share-link { display: flex; gap: .375rem; margin-bottom: .5rem; }
+.share-url { flex: 1 1 auto; min-width: 0; padding: .35rem .5rem; border: 1px solid var(--line); border-radius: .5rem; font: inherit; font-size: .8125rem; }
+.share-link .text-button { white-space: nowrap; }
+.share-buttons { display: flex; flex-wrap: wrap; gap: .375rem; }
+.action-status { margin-bottom: .75rem; color: var(--muted); }
+.task-card[data-shared] .share-button { display: none; }
 .task-actions { display: flex; flex: 0 0 auto; gap: .375rem; }
 .text-button { background: #f1edff; color: var(--primary); }
 .text-button:hover:not(:disabled) { background: #e8e0ff; }
