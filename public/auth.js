@@ -14,7 +14,8 @@ form.addEventListener("submit", async (event) => {
   if (button.disabled) return;
 
   button.disabled = true;
-  errorMessage.hidden = true;
+  // The alert stays in the page, empty: a screen reader hears it when the text arrives.
+  errorMessage.textContent = "";
   const timeout = AbortSignal.timeout(10000);
   try {
     const response = await fetch(form.action, {
@@ -29,7 +30,6 @@ form.addEventListener("submit", async (event) => {
       errorMessage.textContent = response.status === 429 && retryAfter > 0
         ? `Too many login attempts. Wait ${retryAfter}s and try again.`
         : reply?.error ?? `The server returned HTTP ${response.status}.`;
-      errorMessage.hidden = false;
       return;
     }
 
@@ -39,7 +39,6 @@ form.addEventListener("submit", async (event) => {
     errorMessage.textContent = timeout.aborted
       ? "The server took too long to respond."
       : "Could not reach the server. Check that it is running.";
-    errorMessage.hidden = false;
   } finally {
     button.disabled = false;
   }

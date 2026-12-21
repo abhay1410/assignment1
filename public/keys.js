@@ -17,6 +17,18 @@ const listError = document.querySelector("#list-error");
 const empty = document.querySelector("#empty");
 const table = document.querySelector("#key-table");
 const rows = document.querySelector("#key-rows");
+const scopeChoices = document.querySelector(".scope-choices");
+
+// Fixing the field clears its error.
+nameInput.addEventListener("input", () => {
+  nameInput.removeAttribute("aria-invalid");
+  nameInput.removeAttribute("aria-describedby");
+  showMessage(formError);
+});
+scopeChoices.addEventListener("change", () => {
+  scopeChoices.removeAttribute("aria-describedby");
+  showMessage(formError);
+});
 
 const scopeLabels = { "tasks:read": "Read", "tasks:write": "Write" };
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
@@ -24,7 +36,15 @@ const dateTimeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium",
 
 function showMessage(element, text = "") {
   element.textContent = text;
-  element.hidden = !text;
+  // A live region stays in the page, empty when there is nothing to say: a screen reader only
+  // hears a change to a region it already knows about, not one that appears with its text.
+  element.hidden = element.matches("[role=status], [role=alert]") ? false : !text;
+}
+
+const announcer = document.querySelector("#announcer");
+function announce(text) {
+  announcer.textContent = "";
+  setTimeout(() => { announcer.textContent = text; }, 100);
 }
 
 async function requestKeys(path, { method = "GET", body } = {}) {
@@ -76,12 +96,14 @@ function cell(row, content, className) {
 
 function renderKey(key) {
   const row = document.createElement("tr");
+  row.dataset.keyId = key.id;
   const status = keyStatus(key);
   row.dataset.state = status.tone;
 
   const name = document.createElement("div");
   const strong = document.createElement("strong");
   strong.textContent = key.name;
+  strong.tabIndex = -1; // so focus can return to this key after its buttons are gone
   const hint = document.createElement("code");
   hint.className = "key-hint";
   hint.textContent = `tk_live_…${key.key_hint}`; // only the last 4 characters: the key itself is never sent back
@@ -206,14 +228,18 @@ function keyControls(key, badge) {
   }
   if (actions.length === 0) return box;
 
+  let current = null;
   const show = (asking) => {
+    const previous = current;
+    current = asking;
     for (const action of actions) {
       action.start.hidden = Boolean(asking);
       action.confirm.hidden = action !== asking;
     }
     cancel.hidden = !asking;
     badge.textContent = asking ? asking.warning : keyStatus(key).label;
-    (asking ? cancel : actions[0].start).focus();
+    // Backing out returns focus to the button that asked, not the first one in the row.
+    (asking ? cancel : (previous ?? actions[0]).start).focus();
   };
   for (const action of actions) {
     action.confirm.hidden = true;
@@ -223,6 +249,13 @@ function keyControls(key, badge) {
   }
   cancel.hidden = true;
   cancel.addEventListener("click", () => show(null));
+  // Escape backs out of "Yes, revoke?", as it would out of any question.
+  box.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !cancel.hidden) {
+      event.preventDefault();
+      show(null);
+    }
+  });
   box.append(cancel);
   return box;
 }
@@ -269,6 +302,9 @@ async function revokeKey(key, button) {
   try {
     await requestKeys(`/api/keys/${key.id}`, { method: "DELETE" });
     await loadKeys();
+    // The row was rebuilt without its buttons: put focus back on that key, not on the page.
+    (rows.querySelector(`tr[data-key-id="${key.id}"] strong`) ?? document.querySelector("#keys-heading")).focus();
+    announce(`Revoked “${key.name}”. It no longer works.`);
   } catch (error) {
     showMessage(listError, `Could not revoke the key. ${error.message}`);
     button.disabled = false;
@@ -280,12 +316,22 @@ form.addEventListener("submit", async (event) => {
   const name = nameInput.value.trim();
   const scopes = [...form.querySelectorAll("input[name=scope]:checked")].map((input) => input.value);
   nameInput.removeAttribute("aria-invalid");
+  nameInput.removeAttribute("aria-describedby");
+  scopeChoices.removeAttribute("aria-describedby");
   if (!name) {
     nameInput.setAttribute("aria-invalid", "true");
+    nameInput.setAttribute("aria-describedby", "form-error");
+    showMessage(formError, "Give the key a name.");
     nameInput.focus();
-    return showMessage(formError, "Give the key a name.");
+    return;
   }
-  if (scopes.length === 0) return showMessage(formError, "Choose at least one permission.");
+  if (scopes.length === 0) {
+    // Read with the group when focus lands in it.
+    scopeChoices.setAttribute("aria-describedby", "form-error");
+    showMessage(formError, "Choose at least one permission.");
+    scopeChoices.querySelector("input").focus();
+    return;
+  }
 
   const days = Number(expirySelect.value);
   const expires_at = days ? new Date(Date.now() + days * 86_400_000).toISOString() : null;

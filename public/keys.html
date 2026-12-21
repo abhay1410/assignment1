@@ -9,7 +9,8 @@
     <script type="module" src="/keys.js"></script>
   </head>
   <body>
-    <main class="page">
+    <a class="skip-link" href="#keys-heading">Skip to your keys</a>
+    <div class="page">
       <header class="page-header">
         <span class="app-icon" aria-hidden="true"></span>
         <div>
@@ -19,7 +20,7 @@
         <a class="text-button back-link" href="/">← Back to tasks</a>
       </header>
 
-      <div class="workspace">
+      <main class="workspace">
         <section class="panel compose" aria-labelledby="create-heading">
           <h2 id="create-heading">New key</h2>
           <form id="key-form" class="key-form" novalidate>
@@ -42,7 +43,7 @@
                 <option value="">Never</option>
               </select>
             </div>
-            <p id="form-error" class="error" role="alert" hidden></p>
+            <p id="form-error" class="error" role="alert"></p>
             <button class="add-button" type="submit">Create key</button>
           </form>
 
@@ -61,11 +62,11 @@
 
         <section class="panel tasks" aria-labelledby="keys-heading">
           <header class="tasks-header">
-            <h2 id="keys-heading">Your keys</h2>
+            <h2 id="keys-heading" tabindex="-1">Your keys</h2>
           </header>
           <div class="task-results">
             <p id="loading" class="loading">Loading keys…</p>
-            <p id="list-error" class="error" role="alert" hidden></p>
+            <p id="list-error" class="error" role="alert"></p>
             <p id="empty" class="empty" hidden>No keys yet. Make one to start using the API.</p>
             <div class="key-table-wrap">
               <table id="key-table" class="key-table" hidden>
@@ -86,7 +87,8 @@
             <p class="field-hint key-note">Each key may make 60 requests a minute, in bursts of up to 10: Remaining shows how many it can send right now. Rotating gives you a new key and keeps the old one working for 24 hours; revoking stops a key at once.</p>
           </div>
         </section>
-      </div>
-    </main>
+      </main>
+    </div>
+    <div id="announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
   </body>
 </html>
