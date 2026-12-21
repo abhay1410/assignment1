@@ -108,7 +108,7 @@ test("One bad task rejects the whole file, names the task and field, and changes
   assert.equal(body.code, "invalid_task");
   assert.equal(body.index, 3);
   assert.equal(body.field, "status");
-  assert.match(body.error, /^Task 3: status .* 1 more problem in the file\. Nothing was imported\.$/);
+  assert.match(body.error, /^tasks\[3\]\.status: .* 1 more problem in the file\. Nothing was imported\.$/);
   assert.deepEqual(body.errors.map((error: { index: number; field: string }) => [error.index, error.field]), [[3, "status"], [4, "title"]]);
   assert.equal(Number(sqlite.prepare("SELECT COUNT(*) AS n FROM tasks").get()!.n), 0, "A, B and C were not imported either");
 

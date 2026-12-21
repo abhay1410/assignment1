@@ -108,7 +108,7 @@ export function readImportFile(body: unknown, nowMs: number):
       problem: {
         status: 422,
         body: {
-          error: `Task ${first.index}: ${first.field} ${first.message}.${errors.length > 1 ? ` ${errors.length - 1} more problem${errors.length > 2 ? "s" : ""} in the file.` : ""} Nothing was imported.`,
+          error: `tasks[${first.index}].${first.field}: ${first.message}.${errors.length > 1 ? ` ${errors.length - 1} more problem${errors.length > 2 ? "s" : ""} in the file.` : ""} Nothing was imported.`,
           code: "invalid_task", index: first.index, field: first.field, errors: errors.slice(0, 20),
         },
       },

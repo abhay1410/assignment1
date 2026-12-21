@@ -177,6 +177,162 @@ function setMutating(value) {
   for (const card of list.children) updateTaskButtons(card);
 }
 
+// ---- Export and import ----
+const exportButton = document.querySelector("#export-button");
+const exportNext = document.querySelector("#export-next");
+const importButton = document.querySelector("#import-button");
+const importFile = document.querySelector("#import-file");
+const importPreview = document.querySelector("#import-preview");
+const importSummary = document.querySelector("#import-summary");
+const importConfirm = document.querySelector("#import-confirm");
+const importCancel = document.querySelector("#import-cancel");
+const dataStatus = document.querySelector("#data-status");
+const dataError = document.querySelector("#data-error");
+const maxImportBytes = 1024 * 1024;
+const count = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+/** The file's text, kept between the preview and "Import". */
+let pendingImport;
+let nextExportAfter = null;
+let transferring = false;
+
+function setTransferring(value) {
+  transferring = value;
+  for (const button of [exportButton, exportNext, importButton, importConfirm, importCancel]) button.disabled = value;
+}
+
+async function exportTasks(afterId) {
+  if (transferring) return;
+  setTransferring(true);
+  showMessage(dataError);
+  showMessage(dataStatus, "Preparing your file…");
+  exportNext.hidden = true;
+  try {
+    const response = await fetch(`/tasks/export${afterId ? `?after_id=${afterId}` : ""}`, { signal: AbortSignal.timeout(30000) });
+    if (response.status === 401) return returnToLogin();
+    if (!response.ok) throw new Error(`The server returned HTTP ${response.status}.`);
+    const text = await response.text();
+    const file = JSON.parse(text);
+    const name = /filename="([^"]+)"/.exec(response.headers.get("content-disposition") ?? "")?.[1] ?? "tasks.json";
+    // Hand the text to the browser as a download.
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    nextExportAfter = file.next_after_id;
+    showMessage(dataStatus, nextExportAfter
+      ? `Saved ${name}, with the first ${count(file.tasks.length, "task")}. A file holds at most 1,000, so the rest go in the next file.`
+      : `Saved ${name}, with ${count(file.tasks.length, "task")}.`);
+    exportNext.hidden = !nextExportAfter;
+  } catch (error) {
+    showMessage(dataStatus);
+    showMessage(dataError, `Could not export. ${error.name === "TimeoutError" ? "The server took too long." : error.message}`);
+  } finally {
+    setTransferring(false);
+  }
+}
+
+/** Sends the file to /tasks/import. A dry run only counts; nothing is written. */
+async function sendImport(text, dryRun) {
+  let response;
+  try {
+    response = await fetch(`/tasks/import${dryRun ? "?dry_run=true" : ""}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: text, signal: AbortSignal.timeout(60000),
+    });
+  } catch {
+    throw new Error("Could not reach the server.");
+  }
+  if (response.status === 401) {
+    returnToLogin();
+    throw new Error("Sign in to continue.");
+  }
+  const result = await response.json().catch(() => null);
+  if (response.ok && result) return result;
+  if (result?.code === "invalid_task") {
+    const [first] = result.errors;
+    const more = result.errors.length > 1 ? ` (and ${count(result.errors.length - 1, "more problem")})` : "";
+    throw new Error(`Task ${first.index + 1} in the file has a bad “${first.field}”: ${first.message}${more}. Nothing was imported.`);
+  }
+  throw new Error(result?.error ?? `The server returned HTTP ${response.status}.`);
+}
+
+function closeImportPreview() {
+  pendingImport = undefined;
+  importPreview.hidden = true;
+}
+
+importButton.addEventListener("click", () => importFile.click());
+exportButton.addEventListener("click", () => exportTasks());
+exportNext.addEventListener("click", () => exportTasks(nextExportAfter));
+
+importFile.addEventListener("change", async () => {
+  const [file] = importFile.files;
+  importFile.value = ""; // so choosing the same file again still counts as a change
+  if (!file || transferring) return;
+  closeImportPreview();
+  showMessage(dataStatus);
+  showMessage(dataError);
+  if (file.size > maxImportBytes) {
+    showMessage(dataError, `${file.name} is larger than 1 MB. Export fewer tasks per file.`);
+    return;
+  }
+  setTransferring(true);
+  showMessage(dataStatus, `Checking ${file.name}…`);
+  try {
+    const text = await file.text();
+    const preview = await sendImport(text, true);
+    pendingImport = text;
+    const parts = [`${count(preview.total, "task")} in this file`];
+    if (preview.existing) parts.push(`${preview.existing.toLocaleString()} already ${preview.existing === 1 ? "exists" : "exist"}`);
+    let summary = parts.join(", ") + ".";
+    if (preview.reminders_dropped && preview.to_import) {
+      summary += ` ${count(preview.reminders_dropped, "reminder")} already in the past will be left off.`;
+    }
+    showMessage(dataStatus);
+    importSummary.textContent = preview.to_import ? summary : `${summary} Nothing new to import.`;
+    importConfirm.hidden = !preview.to_import;
+    importConfirm.textContent = `Import ${count(preview.to_import, "task")}`;
+    importCancel.textContent = preview.to_import ? "Cancel" : "Close";
+    importPreview.hidden = false;
+    importSummary.focus();
+  } catch (error) {
+    showMessage(dataStatus);
+    showMessage(dataError, error.message);
+  } finally {
+    setTransferring(false);
+  }
+});
+
+importCancel.addEventListener("click", () => {
+  closeImportPreview();
+  importButton.focus();
+});
+
+importConfirm.addEventListener("click", async () => {
+  if (!pendingImport || transferring) return;
+  setTransferring(true);
+  showMessage(dataError);
+  let imported = false;
+  try {
+    const result = await sendImport(pendingImport, false);
+    closeImportPreview();
+    imported = true;
+    const skipped = result.existing ? ` ${result.existing.toLocaleString()} already there ${result.existing === 1 ? "was" : "were"} skipped.` : "";
+    showMessage(dataStatus, `Imported ${count(result.imported, "task")}.${skipped}`);
+    if (result.imported) {
+      if (activeStatus) selectStatus("");
+      await loadTasks({ clearList: true });
+      scheduleActivityRefresh();
+    }
+  } catch (error) {
+    showMessage(dataError, error.message);
+  } finally {
+    setTransferring(false);
+    // Only now: a disabled button cannot take focus.
+    if (imported) importButton.focus();
+  }
+});
+
 function updateTaskButtons(card) {
   for (const button of card.querySelectorAll("button")) {
     const completed = button.dataset.action === "complete" && card.dataset.status === "done";
@@ -640,6 +796,8 @@ function describeActivity(event) {
       return `Created ${quoted(event.task.title)}`;
     case "deleted":
       return `Deleted ${quoted(event.task.title)}`;
+    case "imported":
+      return `Imported ${event.count} ${event.count === 1 ? "task" : "tasks"} from a file`;
     case "smart_add":
       return `Added ${event.tasks.length} ${event.tasks.length === 1 ? "task" : "tasks"} with Smart Add: ${event.tasks.map((task) => quoted(task.title)).join(", ")}`;
     case "updated": {
