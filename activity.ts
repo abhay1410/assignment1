@@ -19,7 +19,9 @@ type BaseEvent = { userId: number; at: Date };
 export type ActivityInput =
   | { action: "created" | "deleted"; userId: number; taskId: number; task: TaskSnapshot }
   | { action: "updated"; userId: number; taskId: number; task: TaskSnapshot; changes: string[] }
-  | { action: "smart_add"; userId: number; taskIds: number[]; tasks: TaskSnapshot[] };
+  | { action: "smart_add"; userId: number; taskIds: number[]; tasks: TaskSnapshot[] }
+  // One event per import, with counts only: an import can hold 1,000 tasks, too many to copy here.
+  | { action: "imported"; userId: number; count: number; existing: number };
 
 export type ActivityDocument = ActivityInput & BaseEvent & { _id: ObjectId };
 

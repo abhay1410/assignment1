@@ -10,7 +10,7 @@ Render’s Free plan can take about a minute to wake after 15 minutes without tr
 
 ## Architecture
 
-A task tracker for people (browser, session cookie) and programs (API key), built over 15 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
+A task tracker for people (browser, session cookie) and programs (API key), built over 16 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
 
 ```mermaid
 flowchart LR
@@ -67,7 +67,7 @@ MongoDB being down is deliberately not on the list: task writes never touch it, 
 3. **Fewer database round trips per API request.** After Day 12's fix, each `/api/v1` request still makes four short trips one after another (address bucket, key lookup, key bucket, usage count). Measure first, then fold them into one statement, then size the pool from data. That raises what each instance can do, which only matters once item 1 lets the instances exist.
 4. **One copy of the embedding model:** a small embedding service, or a hosted embeddings API, instead of a copy in every process.
 
-The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [CLI](#cli), [share links](#share-links), [load testing](#load-testing), [observability](#observability).
+The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [CLI](#cli), [share links](#share-links), [export and import](#export-and-import), [load testing](#load-testing), [observability](#observability).
 
 ## Run it locally
 
@@ -228,6 +228,8 @@ The server logs the Groq call time in milliseconds. The parse response also incl
 | `GET` | `/activity` | List the signed-in user's activity, newest first. Add `?limit=` (up to 50) and `?before=<next_before>` for older pages. Returns `503` if the feed is off or MongoDB is unreachable. |
 | `POST`, `GET`, `DELETE` | `/tasks/{id}/share` | Share a task read-only by link, see its link, or revoke it. See [Share links](#share-links). |
 | `GET` | `/shared/{token}` | The read-only page of a shared task. No account needed. |
+| `GET` | `/tasks/export` | Download every task as a versioned JSON file. See [Export and import](#export-and-import). |
+| `POST` | `/tasks/import` | Import such a file, all or nothing. Add `?dry_run=true` to preview without writing. |
 | `GET` | `/tasks/search?q=` | Rank the signed-in user's tasks by meaning. Returns `200` with scores, or `503` if the model is unavailable. |
 | `GET` | `/tasks` | List tasks in ID order. Returns `200` with an array. |
 | `GET` | `/tasks/{id}` | Read one task. Returns `200` with the task. |
@@ -297,8 +299,8 @@ Each key has one or both of these scopes. Give a key only what it needs: a dashb
 
 | Scope | Allows |
 | --- | --- |
-| `tasks:read` | `GET` and `HEAD` on `/api/v1/tasks`, `/api/v1/tasks/search`, `/api/v1/tasks/shares`, `/api/v1/tasks/{id}` and `/api/v1/tasks/{id}/share` |
-| `tasks:write` | `POST`, `PUT`, `PATCH` and `DELETE` on `/api/v1/tasks`, `/api/v1/tasks/{id}` and `/api/v1/tasks/{id}/share` |
+| `tasks:read` | `GET` and `HEAD` on `/api/v1/tasks`, `/api/v1/tasks/search`, `/api/v1/tasks/shares`, `/api/v1/tasks/export`, `/api/v1/tasks/{id}` and `/api/v1/tasks/{id}/share` |
+| `tasks:write` | `POST`, `PUT`, `PATCH` and `DELETE` on `/api/v1/tasks`, `/api/v1/tasks/{id}` and `/api/v1/tasks/{id}/share`, and `POST` on `/api/v1/tasks/import` |
 
 `GET /api/v1/usage` needs no scope: any working key can read its owner's usage. Calling a route without its scope returns `403` with the code `missing_scope`. Scopes are checked on the server for every request.
 
@@ -609,6 +611,93 @@ The owner's routes work with the session cookie and with API keys (`tasks:write`
 | `GET` | `/shared/{token}` | The read-only page, for anyone. `/shared/{token}.json` returns the same fields as JSON. |
 
 Another person's task is a `404`, the same as a task that does not exist. Links use `PUBLIC_URL` as their address when it is set, and the request's address otherwise.
+
+## Export and import
+
+**Your data** under New task has two buttons. **Export tasks** downloads every task as one JSON file. **Import tasks…** reads such a file, shows what it would do ("3 tasks in this file, 2 already exist"), and writes nothing until you press **Import**. An import lands completely or not at all.
+
+### The file
+
+```json
+{
+  "version": 1,
+  "exported_at": "2026-12-21T10:00:00.000Z",
+  "next_after_id": null,
+  "tasks": [
+    {"id": 4, "title": "Call the plumber", "description": "About the sink", "status": "todo",
+     "created_at": "2026-12-01T10:00:00.000Z", "remind_at": "2027-01-05T09:00:00.000Z"},
+    {"id": 7, "title": "Buy milk", "description": null, "status": "done",
+     "created_at": "2026-12-02T08:30:00.000Z", "remind_at": null, "source": "smart_add"}
+  ]
+}
+```
+
+**Why `version`.** The file will outlive this code. Someone exports today and imports in a year, after the format has changed: a field renamed, a new status, tags. Without a version the importer would have to guess what an old file means from its shape, and guessing wrong silently corrupts data. With it, the importer knows exactly which rules wrote the file: version 1 is read as version 1, a future version 2 file is read as version 2, and an old version 1 file can still be converted on the way in (a migration). A version this server does not know is refused by name (`unsupported_version`), never half-understood. For the same reason the format is strict: a field version 1 does not have, such as `user_id` or a typo like `titel`, is an error, not something quietly ignored.
+
+### Validation at the boundary
+
+Everything in the file is untrusted, even when it says it came from here. It is checked with zod before anything touches the database: every task, every field, types, statuses, timestamps with a timezone, no null characters, no `created_at` in the future. Past that point the code works with known-good values only.
+
+**All or nothing.** One bad task rejects the whole file. The answer lists every problem (up to 20), each with its index in `tasks` and the field, for example `tasks[3].status: Invalid option`, so the file can be fixed in one go. A half-imported file is the worst outcome: you would have to work out which tasks made it in before trying again.
+
+The inserts then run in **one transaction**, with the dedupe check, the reminder jobs (made by triggers on insert) and the activity event. If anything fails halfway, all of it rolls back. A test makes the database fail on the second batch of inserts, after 200 of 300 tasks went in, and checks that no task, job or event is left.
+
+**The limits of one transaction.** It holds its locks until it commits, and on PostgreSQL every inserted row stays invisible and uncommitted until the end. That is fine for 1,000 short rows (a fraction of a second, inserted 200 per statement), and is a big part of why there is a cap. A 100,000-task import in one transaction would hold locks for a long time, could hit statement timeouts, and would roll back all of it for one late failure. At that size the right design is different: import in chunks, each its own transaction, with a record of how far it got so a retry resumes rather than restarts. All or nothing stops being affordable at some size; the cap keeps this import below it.
+
+### Dedupe: what counts as "the same task"
+
+Importing the same file twice must not double everything. People retry when the network drops, and import the same backup twice. So the import is **idempotent**: a second run adds nothing.
+
+**The rule: a task is identified by its title, description and `created_at`.** Not by the id in the file, and not by status or reminder.
+
+- **Not the id:** the id comes from the database that exported it. In another account, or after a database move, the same number means a different task, or someone else's. The ids in the file are read, so a file stays valid, and then ignored.
+- **Not status or reminder:** those change while a task is still the same task. A task exported as todo and later marked done is still the task in the file.
+- **`created_at`, not text alone:** two tasks called "Buy milk", created a week apart, are two tasks.
+- **Counted, not just matched:** if the file has "Buy milk" twice with the same timestamp, and the account has one, one more is imported. So two genuinely identical tasks are both kept, and importing the file again still adds nothing.
+
+**What it gets wrong:**
+
+- **Edits made after the export.** Export, rename "Call plumber" to "Call the plumber", import the old file: the old title is no longer in the account, so it comes back as an extra task. Import never updates an existing task. It only adds what is missing, by design, so an old file can never overwrite newer work.
+- **Status changes are not applied.** A task that is done in the file and todo in the account is "already there", and stays todo.
+- **Identical tasks are only told apart by time.** Two different tasks with the same title and description that were created in the same millisecond, in two different accounts, look like one task. Exporting from one and importing into the other imports one, not two. That is rare, but possible with Smart Add, which saves a batch in one transaction, so its tasks share a timestamp on PostgreSQL. Within one file, counting keeps them apart.
+
+A content hash or a random import id stored with each task would avoid some of these, at the cost of a new column. Content plus time needs nothing stored, and works for files exported before this feature existed.
+
+**Two imports at once.** Both would check "is it there?", both would see no, and both would insert. On PostgreSQL the import locks the account's user row first, so the second waits until the first commits, then finds the tasks there. SQLite allows one writer at a time anyway. A test proves the lock matters: another connection inserts the same tasks inside an open transaction while holding the lock. The import waits, then finds them; with the lock removed, the test fails.
+
+### Ids, `created_at` and reminders
+
+- **ids:** always made fresh by this database. A file cannot choose ids, and cannot name an account: tasks go to whoever is signed in (or owns the API key), whatever the file says.
+- **`created_at`:** kept from the file, so a restored task keeps its history and sorts where it did. It cannot be in the future (5 minutes of clock skew allowed). It is your own account, so backdating harms only your own sorting.
+- **`remind_at` already in the past: dropped.** The task is kept; its reminder is set to none, and the answer counts them (`reminders_dropped`, "1 reminder already in the past will be left off"). The alternatives were worse:
+  - Keeping it would schedule a job due in the past. The worker would fire every one of them the moment the import commits: a burst of notifications about deadlines that have gone.
+  - Refusing the file would make every old export unimportable, since a backup almost always has some past reminders.
+
+  A future reminder is kept and scheduled as usual.
+
+### The caps
+
+| Cap | Value | Past it |
+| --- | --- | --- |
+| Upload size | 1 MB | `413 file_too_large`; nothing past the limit is kept |
+| Tasks per import | 1,000 | `413 too_many_tasks` |
+| Tasks per export file | 1,000, and under 1 MB | The file stops; `next_after_id` says where the next starts |
+
+**The export cap matches the import cap on purpose:** every file this server exports can be imported again as it is. A file that stops early sets `next_after_id`, and `GET /tasks/export?after_id=N` continues from there. The page offers **Export the next file**. An account small enough for one file gets `null`. A file also stops before 1 MB, in case its tasks have long descriptions.
+
+**Why Content-Length is not a size limit.** It is the client's claim about the body, not a measurement. A chunked upload sends no Content-Length at all, and a broken or hostile client can send more than it claimed. So the server uses it only for an early no (a claim over 1 MB is refused before reading anything). The real check counts the bytes as they arrive, and stops at the first byte past 1 MB, keeping nothing. A test sends 1.5 MB chunked and never finishes the request: a server that waited for the whole body would hang, and this one answers 413 at once.
+
+**Answering a 413 politely.** Simply closing the connection while the client is still sending makes TCP send a reset, and the client may never read the 413. So the server answers, then reads and throws away whatever still arrives (a "lingering close", as nginx calls it), and hangs up after 5 seconds.
+
+### The routes
+
+Both work with the session cookie and with API keys: export needs `tasks:read`, import `tasks:write`. They live at `/tasks/...` and `/api/v1/tasks/...`.
+
+| Method | Path | Does |
+| --- | --- | --- |
+| `GET` | `/tasks/export` | Download the file (`Content-Disposition: attachment`). `?after_id=N` for the next file. |
+| `POST` | `/tasks/import` | Import a file. `200` with `total`, `existing`, `reminders_dropped` and `imported`. `422` with `index`, `field` and `errors` for a bad task; nothing is written. |
+| `POST` | `/tasks/import?dry_run=true` | The same checks and counts, with `to_import` instead of `imported`, and nothing written. The page's preview uses it. |
 
 ## Scheduling reminders
 

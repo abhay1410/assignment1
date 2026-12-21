@@ -32,6 +32,7 @@ import { searchTasks } from "./semantic-search.ts";
 import { createSessionStore } from "./sessions.ts";
 import { createTaskListCache, type TaskListQuery } from "./task-list-cache.ts";
 import { attachTaskSockets, type TaskChangeAction } from "./task-sockets.ts";
+import { maxImportBytes, maxImportTasks, planImport, readImportFile, readJsonUpTo, writeExportFile } from "./task-transfer.ts";
 import {
   createSmartAddDraftStore,
   omitRepeatedDescription,
@@ -70,6 +71,7 @@ const knownRoutes = new Set([
   ...frontendFiles.keys(), "/ws", "/healthz", "/readyz", "/metrics", "/admin/errors",
   "/auth/signup", "/auth/login", "/auth/me", "/auth/logout", "/activity", "/notifications",
   "/tasks", "/tasks/search", "/tasks/parse", "/tasks/:id", "/tasks/:id/share", "/tasks/shares", "/shared/:token",
+  "/tasks/export", "/tasks/import", "/api/v1/tasks/export", "/api/v1/tasks/import",
   "/api/keys", "/api/keys/:id", "/api/keys/:id/rotate", "/api/v1/tasks", "/api/v1/tasks/search", "/api/v1/tasks/:id", "/api/v1/usage",
   "/api/v1/tasks/:id/share", "/api/v1/tasks/shares",
 ]);
@@ -395,6 +397,9 @@ export function createTaskServer(
     WHERE id = CAST($5 AS BIGINT) AND user_id = $6
     RETURNING ${taskColumns}
   `;
+  const exportTasks = `SELECT ${taskColumns} FROM tasks WHERE user_id = $1 AND id > $2 ORDER BY id LIMIT $3`;
+  /** Rows per INSERT during an import: well inside both databases' limit on parameters. */
+  const importBatchSize = 200;
   const deleteTask = `DELETE FROM tasks WHERE id = CAST($1 AS BIGINT) AND user_id = $2 RETURNING ${taskColumns}`;
 
   function recordTaskChanges(userId: number, action: TaskChangeAction, tasks: DatabaseRow[]) {
@@ -832,6 +837,7 @@ export function createTaskServer(
         response.setHeader("Request-Id", requestContext.getStore()?.requestId ?? randomUUID());
         const apiPath = path.slice("/api/v1".length);
         if (apiPath !== "/tasks" && apiPath !== "/tasks/search" && apiPath !== "/tasks/shares" && apiPath !== "/usage" &&
+          apiPath !== "/tasks/export" && apiPath !== "/tasks/import" &&
           !/^\/tasks\/[1-9]\d*(\/share)?$/.test(apiPath)) {
           sendJson(response, 404, { error: `No such endpoint: ${request.method} ${path}` });
           return;
@@ -1048,6 +1054,93 @@ export function createTaskServer(
           return;
         }
         await sendParsedTask(request, response, userId, multiple === "true", drafts, parseTask, log);
+        return;
+      }
+
+      if (path === "/tasks/export") {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          sendMethodNotAllowed(response, "GET, HEAD");
+          return;
+        }
+        const query = new URLSearchParams(target.slice(path.length + 1));
+        const afterId = readPageNumber(query.get("after_id"), 0, 0);
+        if (afterId === null) {
+          sendJson(response, 422, { error: "after_id must be a whole number." });
+          return;
+        }
+        // One more row than a file holds, to know whether there is a next file.
+        const rows = await database.query(exportTasks, [userId, afterId, maxImportTasks + 1]);
+        const exportedAt = new Date(now()).toISOString();
+        const file = writeExportFile(rows, exportedAt);
+        const name = `tasks-${exportedAt.slice(0, 10)}${afterId ? `-after-${afterId}` : ""}.json`;
+        response.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${name}"`,
+          "Content-Length": Buffer.byteLength(file.text),
+        });
+        response.end(request.method === "HEAD" ? undefined : file.text);
+        return;
+      }
+      if (path === "/tasks/import") {
+        if (request.method !== "POST") {
+          sendMethodNotAllowed(response, "POST");
+          return;
+        }
+        const dryRun = new URLSearchParams(target.slice(path.length + 1)).get("dry_run");
+        if (dryRun !== null && dryRun !== "true" && dryRun !== "false") {
+          sendJson(response, 422, { error: "dry_run must be true or false." });
+          return;
+        }
+        const upload = await readJsonUpTo(request, maxImportBytes);
+        if (!("json" in upload)) {
+          if (upload.hangUp) {
+            // The client may still be sending. Closing the socket on unread data makes TCP send a
+            // reset, and the client can lose this answer. So: answer, then read and throw away
+            // whatever still arrives (nothing is kept), and hang up after a few seconds anyway.
+            // (Not "Connection: close": Node would close at once, on the unread data.)
+            response.once("finish", () => {
+              request.resume();
+              setTimeout(() => request.destroy(), 5000).unref();
+            });
+          }
+          sendJson(response, upload.status, { error: upload.error, code: upload.code });
+          return;
+        }
+        const file = readImportFile(upload.json, now());
+        if ("problem" in file) {
+          sendJson(response, file.problem.status, file.problem.body);
+          return;
+        }
+        // All or nothing: the dedupe check and every insert in ONE transaction. If any insert
+        // fails, all of them roll back, and the outbox event with them.
+        const { plan, created } = await database.withTransaction(async (tx) => {
+          // Two imports for one account at once would both see "not there yet" and both insert.
+          // Locking the user's row makes the second wait for the first. (SQLite: one writer anyway.)
+          if (database.dialect === "postgres") await tx.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [userId]);
+          const plan = planImport(await tx.query("SELECT title, description, created_at FROM tasks WHERE user_id = $1", [userId]), file.tasks);
+          const created: Record<string, unknown>[] = [];
+          if (dryRun === "true") return { plan, created };
+          for (let start = 0; start < plan.toInsert.length; start += importBatchSize) {
+            const batch = plan.toInsert.slice(start, start + importBatchSize);
+            const values: SqlValue[] = [userId];
+            const placeholders = batch.map((task) => {
+              const first = values.length + 1;
+              values.push(task.title, task.description, task.status, task.ai_generated, task.remind_at, task.created_at);
+              return `($1, ${[0, 1, 2, 3, 4, 5].map((offset) => `$${first + offset}`).join(", ")})`;
+            });
+            const rows = await tx.query(
+              `INSERT INTO tasks (user_id, title, description, status, ai_generated, remind_at, created_at)
+               VALUES ${placeholders.join(", ")} RETURNING ${taskColumns}`, values);
+            created.push(...rows.map(formatTask));
+          }
+          if (created.length > 0) await addActivityToOutbox(tx, { action: "imported", userId, count: created.length, existing: plan.existing });
+          return { plan, created };
+        });
+        if (created.length > 0) recordTaskChanges(userId, "created", created);
+        const counts = { total: file.tasks.length, existing: plan.existing, reminders_dropped: file.remindersDropped };
+        sendJson(response, 200, dryRun === "true"
+          ? { dry_run: true, ...counts, to_import: plan.toInsert.length }
+          : { dry_run: false, ...counts, imported: created.length });
         return;
       }
 

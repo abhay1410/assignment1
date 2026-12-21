@@ -321,6 +321,15 @@ textarea { resize: vertical; }
 .share-link .text-button { white-space: nowrap; }
 .share-buttons { display: flex; flex-wrap: wrap; gap: .375rem; }
 .action-status { margin-bottom: .75rem; color: var(--muted); }
+.data-transfer { display: grid; gap: .625rem; margin-top: 1.5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
+.data-transfer h2 { font-size: 1.125rem; }
+.data-note, .data-status { color: var(--muted); font-size: .875rem; }
+.data-buttons { display: flex; flex-wrap: wrap; gap: .375rem; }
+.data-transfer #export-next { justify-self: start; }
+.import-preview { display: grid; gap: .625rem; padding: .875rem; background: #f7f6fc; border: 1px solid var(--line); border-radius: .625rem; }
+.import-summary { font-size: .9375rem; }
+.import-summary:focus { outline: none; }
+.import-preview .add-button { min-height: 2.25rem; font-size: .875rem; }
 .task-card[data-shared] .share-button { display: none; }
 .task-actions { display: flex; flex: 0 0 auto; gap: .375rem; }
 .text-button { background: #f1edff; color: var(--primary); }

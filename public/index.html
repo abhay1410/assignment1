@@ -51,6 +51,26 @@
             <p id="form-error" class="error" role="alert" hidden></p>
             <button class="add-button" type="submit"><span aria-hidden="true">+</span> Add task</button>
           </form>
+          <section class="data-transfer" aria-labelledby="data-heading">
+            <h2 id="data-heading">Your data</h2>
+            <p class="data-note">Download every task as a JSON file, or bring in a file exported from here.</p>
+            <div class="data-buttons">
+              <button id="export-button" class="text-button" type="button">Export tasks</button>
+              <button id="import-button" class="text-button" type="button" aria-describedby="import-limits">Import tasks…</button>
+              <input id="import-file" type="file" accept=".json,application/json" hidden>
+            </div>
+            <p id="import-limits" class="data-note">Up to 1,000 tasks and 1 MB per file.</p>
+            <p id="data-status" class="data-status" role="status" hidden></p>
+            <button id="export-next" class="text-button" type="button" hidden>Export the next file</button>
+            <p id="data-error" class="error" role="alert" hidden></p>
+            <div id="import-preview" class="import-preview" hidden>
+              <p id="import-summary" class="import-summary" tabindex="-1"></p>
+              <div class="data-buttons">
+                <button id="import-confirm" class="add-button" type="button">Import</button>
+                <button id="import-cancel" class="text-button" type="button">Cancel</button>
+              </div>
+            </div>
+          </section>
         </section>
 
         <section class="panel tasks" aria-labelledby="tasks-heading">
