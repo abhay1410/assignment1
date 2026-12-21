@@ -10,7 +10,7 @@ Render’s Free plan can take about a minute to wake after 15 minutes without tr
 
 ## Architecture
 
-A task tracker for people (browser, session cookie) and programs (API key), built over 16 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
+A task tracker for people (browser, session cookie) and programs (API key), built over 17 days. It runs as one Render service holding two Node processes, the **API** and the **worker**, with tasks in PostgreSQL and the activity feed in MongoDB.
 
 ```mermaid
 flowchart LR
@@ -67,7 +67,7 @@ MongoDB being down is deliberately not on the list: task writes never touch it, 
 3. **Fewer database round trips per API request.** After Day 12's fix, each `/api/v1` request still makes four short trips one after another (address bucket, key lookup, key bucket, usage count). Measure first, then fold them into one statement, then size the pool from data. That raises what each instance can do, which only matters once item 1 lets the instances exist.
 4. **One copy of the embedding model:** a small embedding service, or a hosted embeddings API, instead of a copy in every process.
 
-The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [CLI](#cli), [share links](#share-links), [export and import](#export-and-import), [load testing](#load-testing), [observability](#observability).
+The full reasoning for each piece is in its own section below: [reminders](#scheduling-reminders), [WebSockets](#websocket-connections), [cache](#task-list-cache), [search](#semantic-search), [activity feed](#activity-feed), [public API](#for-developers), [CLI](#cli), [share links](#share-links), [export and import](#export-and-import), [accessibility](#accessibility), [load testing](#load-testing), [observability](#observability).
 
 ## Run it locally
 
@@ -698,6 +698,106 @@ Both work with the session cookie and with API keys: export needs `tasks:read`, 
 | `GET` | `/tasks/export` | Download the file (`Content-Disposition: attachment`). `?after_id=N` for the next file. |
 | `POST` | `/tasks/import` | Import a file. `200` with `total`, `existing`, `reminders_dropped` and `imported`. `422` with `index`, `field` and `errors` for a bad task; nothing is written. |
 | `POST` | `/tasks/import?dry_run=true` | The same checks and counts, with `to_import` instead of `imported`, and nothing written. The page's preview uses it. |
+
+## Accessibility
+
+The whole app works with a keyboard alone and makes sense to a screen reader: sign in, add, filter, Smart Add, complete, delete, share, export and import, the API keys page, and a shared link. This section is what I found, what changed, and what I left. The raw notes, before any fix, are in [docs/accessibility-audit.md](docs/accessibility-audit.md).
+
+### How I checked
+
+1. **axe-core on every page.** It found **nothing**, on every page, even with every hidden message forced visible.
+2. **A keyboard-only walk:** Tab, Shift+Tab, Enter and Escape through every flow, recording where focus landed after each action.
+3. **A log of every live region** that changed, which is what a screen reader would read out.
+4. **A contrast check of what axe does not measure:** borders, the focus ring, placeholders, disabled text.
+
+Steps 2 to 4 found 11 problems that axe passed. Automated checks catch something like a third of real accessibility problems; the rest needs a person, a keyboard and patience.
+
+### The three worst, before and after
+
+**1. Completing or deleting a task threw you back to the top.**
+
+- **Before:** after **Mark done** or **Delete**, the list was redrawn and focus went to the "Tasks" heading. With 50 tasks, a keyboard user had to Tab back through everything to reach the next one, after every single action.
+- **After:** focus stays on the same task when it is still shown. Otherwise it goes to the task that took its place, or the one before it if you removed the last. Only an empty list sends it to the heading. It never falls to the page.
+- **API keys:** revoking a key used to drop focus to `<body>`, and now returns it to that key.
+
+**2. Nothing was announced.**
+
+- **Before:** add, complete and delete changed the screen and said nothing. A screen reader user heard "Loading tasks…" and had to go and look.
+- **After:** one always-present, empty `aria-live="polite"` region says "Added “Renew passport”.", "Marked “Water the plants” done.", "Deleted …", "Revoked … It no longer works."
+- **The quieter bug underneath:** nearly every status and error message *was* a live region, but started `hidden` and appeared at the same moment its text was set. Screen readers often miss a region that appears and changes in one step, because they only watch regions already in the page. Now every one is in the page from the start, empty. An empty one is taken out of the layout with CSS but stays in the accessibility tree.
+
+**3. Text fields had almost invisible edges.**
+
+- **Before:** field borders were `#d7d3e5` on white, **1.46:1**. WCAG 1.4.11 asks 3:1 for anything you need to see to use a control. With low vision, or on a washed-out screen, the fields simply were not there.
+- **After:** `#8a85a2`, **3.3:1 to 3.5:1** on every background a field sits on.
+
+### Every colour that changed
+
+| What | Before | After |
+| --- | --- | --- |
+| Field, select and share link borders | `#d7d3e5`, 1.46:1 | `#8a85a2`, 3.28:1 or more |
+| Focus ring | `#8d7aec`, 3.19:1 to 3.43:1 (passing, barely) | `#5139cc` (the brand purple), 6.96:1 or more |
+
+All text already passed AA. The lowest are placeholders at 4.97:1; muted grey text is 5.57:1 or more. The [contrast test](tests/accessibility.test.ts) checks 34 text and background pairs.
+
+### The other fixes
+
+- **A skip link** ("Skip to your tasks", "Skip to your keys") is the first thing Tab reaches. Reaching the first task took 15 Tab presses; now it is Tab, Enter and 6 more.
+- **Landmarks:** the page header was inside `<main>`, so "main content" started with the banner. Now it sits outside.
+- **Escape** backs out of "Yes, revoke?" and "Yes, rotate?", and returns focus to the button that asked.
+- **Errors moved focus to the field in the task forms, but not everywhere.** "Choose at least one permission" now moves focus to the permissions, with the error linked by `aria-describedby`. So is the name error on the keys page.
+- **A done task no longer has a disabled "Mark done"** button: a control that can never work is noise, read out as "dimmed".
+- **The hidden file picker** behind "Import tasks…" got a name. The automated label check found that one.
+
+### Motion
+
+The app has no transitions or animations: hover colours change instantly, the done strike-through is static, and the activity feed refresh replaces the list. So `prefers-reduced-motion` has nothing to switch off today. The stylesheet still honours it: under `reduce`, every animation and transition is cut to nothing, and smooth scrolling is off. Anything added later respects it by default. The setting means "movement makes me ill", so it is a promise, not an optimisation.
+
+For Windows high contrast (`forced-colors`), badges and panels get a real outline, since their background colours are replaced.
+
+### What I deliberately did not fix
+
+**The number of Tab stops in a long list.** Each task has three or four buttons, so 50 tasks are about 175 Tab stops.
+
+The textbook fix is a *roving tabindex*: the list is one Tab stop, and the arrow keys move between tasks and their buttons. I left it.
+
+- **It is a redesign, not a fix.** It changes how the whole list behaves, and needs its own key handling, focus memory and screen reader testing. A half-done one is worse than plain buttons, which every screen reader and switch device already understands.
+- **The real pain is mostly gone.** The skip link jumps to the list. Screen reader users can jump task to task by heading, since each title is a heading. And focus no longer resets to the top after each action, which was the part that made long lists unusable.
+- **It is the next thing to do** if lists get long, together with keyboard shortcuts for complete and delete.
+
+I also left disabled buttons at 2.58:1. WCAG exempts disabled controls, and they are disabled only for the moment a request is running.
+
+### What runs automatically
+
+`tests/accessibility.test.ts`, part of `npm test`:
+
+- **axe-core in jsdom** on every page, signed in and out, with tasks rendered into the list the way the app draws them, plus the shared page. jsdom has no layout, so axe's contrast rule is off there.
+- **A real-label check.** axe accepts a placeholder as a field's name, which is exactly what this day says not to rely on. So the test also checks that every field has a `<label>` or an explicit name.
+- **Live regions:** none starts hidden with text still to come. The announcer exists, and the skip link comes first and has a target that can take focus.
+- **Contrast:** the 34 pairs, computed with the WCAG formula. Each colour must still be in the stylesheet, so a colour change has to update the table.
+
+I checked that each part can fail: removing a label, restoring the old border colour and hiding a live region each turn the test red.
+
+**Not automated:** where focus goes after an action, and what is announced. The test suite has no browser that runs the page's scripts, so those were checked by hand in Chromium (above). I also have not tested with a real screen reader such as NVDA. The live region and focus behaviour follow the patterns screen readers support, but "should be read" is not "heard it read".
+
+### Semantic HTML first, ARIA second
+
+Almost all of this is plain HTML doing its job:
+
+- `<button>` for buttons, `<label for>` for fields, `<ul>` and `<li>` for the list, `<h3>` for each task title;
+- `<main>`, `<header>` and `role="search"` for the landmarks;
+- `<fieldset>` and `<legend>` for the permission checkboxes.
+
+ARIA is only where HTML has no word for it:
+
+- `aria-live` and `role="status"`/`"alert"` for announcements;
+- `aria-pressed` for the filter toggle buttons;
+- `aria-describedby` to tie an error to its field;
+- `aria-label` where a button's visible text ("Delete") needs its task ("Delete: Book the dentist").
+
+The first rule of ARIA is not to use it when an element already means the right thing, because ARIA only changes what is *said*, not what the element *does*.
+
+**Polite or assertive:** actions are announced politely, after whatever the screen reader is saying, because you just did them and expect them. Errors use `role="alert"`, which is assertive and interrupts, because something you wanted did not happen.
 
 ## Scheduling reminders
 

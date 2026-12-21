@@ -160,7 +160,29 @@ async function requestApi(path, { method = "GET", body, signal, returnHeader } =
 
 function showMessage(element, text = "") {
   element.textContent = text;
-  element.hidden = !text;
+  // A live region stays in the page, empty when there is nothing to say: a screen reader only
+  // hears a change to a region it already knows about, not one that appears with its text.
+  element.hidden = element.matches("[role=status], [role=alert]") ? false : !text;
+}
+
+const announcer = document.querySelector("#announcer");
+/** Says what just happened, for screen readers, without moving focus. */
+function announce(text) {
+  // Emptied first, so the same sentence twice in a row ("Deleted 'Buy milk'") is read twice.
+  announcer.textContent = "";
+  setTimeout(() => { announcer.textContent = text; }, 100);
+}
+
+/**
+ * Where focus goes after a task is changed or removed, so a keyboard user keeps their place:
+ * the same task if it is still in the list, else the task that took its place, else the one
+ * before it, else the list's heading. Never the page itself.
+ */
+function focusNearTask(id, index, preferredAction) {
+  const cards = [...list.children];
+  const card = cards.find((item) => item.dataset.id === id) ?? cards[index] ?? cards[index - 1];
+  const usable = card ? [...card.querySelectorAll("button")].filter((button) => !button.disabled && !button.hidden && button.offsetParent !== null) : [];
+  (usable.find((button) => button.dataset.action === preferredAction) ?? usable[0] ?? tasksHeading).focus();
 }
 
 function selectStatus(status) {
@@ -336,6 +358,9 @@ importConfirm.addEventListener("click", async () => {
 function updateTaskButtons(card) {
   for (const button of card.querySelectorAll("button")) {
     const completed = button.dataset.action === "complete" && card.dataset.status === "done";
+    // A done task has no "Mark done" at all: a button that can never work is only noise.
+    // (Only this button: others, such as "New link", are shown or hidden elsewhere.)
+    if (button.dataset.action === "complete") button.hidden = completed;
     button.disabled = mutating || completed;
   }
 }
@@ -554,6 +579,7 @@ smartForm.addEventListener("submit", async (event) => {
     const addedMessage = tasks.length === 1
       ? "Added a task suggested by Groq."
       : `Added ${tasks.length} tasks suggested by Groq.`;
+    // smartStatus is a live region: this sentence is read out.
     showMessage(smartStatus, smartAddToken ? addedMessage : "Saved your original sentence.");
     await refreshAfterCreate(tasks[0]);
   } catch (error) {
@@ -598,6 +624,7 @@ form.addEventListener("submit", async (event) => {
     });
     form.reset();
     await refreshAfterCreate(task);
+    announce(`Added “${task.title}”.`);
     if (document.activeElement === document.body) titleInput.focus();
   } catch (error) {
     showMessage(formError, `Could not add task. ${error.message}`);
@@ -614,6 +641,8 @@ list.addEventListener("click", async (event) => {
 
   const card = button.closest("li");
   const { id } = card.dataset;
+  const index = [...list.children].indexOf(card);
+  const title = card.querySelector(".task-title").textContent;
   const { action } = button.dataset;
   const restoreFocus = document.activeElement === button;
   showMessage(actionError);
@@ -624,6 +653,7 @@ list.addEventListener("click", async (event) => {
   }
   // Buttons are disabled while busy and cannot take focus until it ends, so focus moves after.
   let focusAfter;
+  let refocus = false;
   setMutating(true);
   try {
     if (action === "share") {
@@ -650,6 +680,8 @@ list.addEventListener("click", async (event) => {
       body: { status: "done" },
     });
     await loadTasks();
+    announce(deleting ? `Deleted “${title}”.` : `Marked “${title}” done.`);
+    refocus = restoreFocus;
   } catch (error) {
     const verbs = { share: "share task", "stop-sharing": "stop sharing", delete: "delete task", complete: "mark task done" };
     showMessage(actionError, `Could not ${verbs[action]}. ${error.message}`);
@@ -657,6 +689,9 @@ list.addEventListener("click", async (event) => {
     setMutating(false);
     if (focusAfter) {
       focusAfter.focus();
+    } else if (refocus) {
+      // Only now: buttons are disabled while busy, and a disabled button cannot take focus.
+      focusNearTask(id, index, action === "delete" ? "delete" : "complete");
     } else if (restoreFocus && document.activeElement === document.body) {
       (button.isConnected && !button.disabled ? button : tasksHeading).focus();
     }

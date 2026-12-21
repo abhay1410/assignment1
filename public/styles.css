@@ -20,8 +20,44 @@ button { cursor: pointer; }
 button:disabled { cursor: default; }
 
 :focus-visible {
-  outline: 3px solid #8d7aec;
+  /* The brand purple: 7:1 against the page (was #8d7aec, 3.2:1). */
+  outline: 3px solid var(--primary);
   outline-offset: 3px;
+}
+
+/* First thing a keyboard reaches; out of sight until it has focus. */
+.skip-link {
+  position: absolute;
+  top: .75rem;
+  left: .75rem;
+  z-index: 10;
+  padding: .625rem 1rem;
+  color: white;
+  background: var(--primary);
+  border-radius: .5rem;
+  font-weight: 650;
+  transform: translateY(-200%);
+}
+.skip-link:focus { transform: none; }
+
+/* Messages that screen readers listen to stay in the page from the start, so a change is heard.
+   While empty they take no room: out of the layout, but still in the accessibility tree. */
+[role="status"]:empty, [role="alert"]:empty { position: absolute; margin: 0; padding: 0; }
+
+/* "Reduce motion" means "movement makes me ill". Nothing here animates today; this keeps it so
+   for anything added later, and for the browser's own smooth scrolling. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Windows high contrast replaces colours; keep the badges and panels outlined so they stay visible. */
+@media (forced-colors: active) {
+  .status-label, .share-badge, .ai-badge, .panel, .share-panel, .import-preview { border: 1px solid CanvasText; }
 }
 
 .page {
@@ -146,7 +182,8 @@ input, textarea {
   padding: .625rem .75rem;
   color: inherit;
   background: #fcfbfe;
-  border: 1px solid #d7d3e5;
+  /* 3.3:1 or more against every background a field sits on (was #d7d3e5, 1.46:1). */
+  border: 1px solid #8a85a2;
   border-radius: .625rem;
 }
 
@@ -317,7 +354,7 @@ textarea { resize: vertical; }
 .share-panel[hidden], .share-link[hidden], .share-note[hidden] { display: none; }
 .share-state, .share-note { margin: 0 0 .5rem; color: var(--muted); font-size: .875rem; }
 .share-link { display: flex; gap: .375rem; margin-bottom: .5rem; }
-.share-url { flex: 1 1 auto; min-width: 0; padding: .35rem .5rem; border: 1px solid var(--line); border-radius: .5rem; font: inherit; font-size: .8125rem; }
+.share-url { flex: 1 1 auto; min-width: 0; padding: .35rem .5rem; border: 1px solid #8a85a2; border-radius: .5rem; font: inherit; font-size: .8125rem; }
 .share-link .text-button { white-space: nowrap; }
 .share-buttons { display: flex; flex-wrap: wrap; gap: .375rem; }
 .action-status { margin-bottom: .75rem; color: var(--muted); }
@@ -369,7 +406,7 @@ textarea { resize: vertical; }
 .scope-choices label { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; font-size: .9375rem; }
 .scope-choices input { width: auto; accent-color: var(--primary); }
 .scope-choices code, .key-hint { color: var(--muted); font-size: .8125rem; }
-select { width: 100%; padding: .625rem .75rem; color: inherit; font: inherit; background: #fcfbfe; border: 1px solid #d7d3e5; border-radius: .625rem; }
+select { width: 100%; padding: .625rem .75rem; color: inherit; font: inherit; background: #fcfbfe; border: 1px solid #8a85a2; border-radius: .625rem; }
 .new-key { display: grid; gap: .75rem; margin-top: 1.125rem; padding: 1rem; background: #f4fbf7; border: 1px solid #b9e2cc; border-radius: .875rem; }
 .new-key h3 { font-size: 1.0625rem; }
 .new-key p { font-size: .9375rem; }
