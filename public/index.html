@@ -58,7 +58,7 @@
             <div class="data-buttons">
               <button id="export-button" class="text-button" type="button">Export tasks</button>
               <button id="import-button" class="text-button" type="button" aria-describedby="import-limits">Import tasks…</button>
-              <input id="import-file" type="file" accept=".json,application/json" hidden>
+              <input id="import-file" type="file" accept=".json,application/json" aria-label="Choose a file to import" hidden>
             </div>
             <p id="import-limits" class="data-note">Up to 1,000 tasks and 1 MB per file.</p>
             <p id="data-status" class="data-status" role="status"></p>
@@ -107,7 +107,7 @@
               <p id="list-error" class="error" role="alert"></p>
               <button id="retry" class="text-button" type="button">Try again</button>
             </div>
-            <p id="empty" class="empty" role="status" hidden></p>
+            <p id="empty" class="empty" role="status"></p>
             <ul id="task-list" class="task-list" aria-label="Tasks"></ul>
           </div>
           <section class="activity" aria-labelledby="activity-heading">

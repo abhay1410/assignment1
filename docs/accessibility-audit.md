@@ -26,7 +26,7 @@ That is the point of doing the rest by hand: automated checks find roughly a thi
 | 5 | API keys | After **Yes, revoke**, the list is rebuilt and focus falls to `<body>`. | Keyboard users are thrown back to the top of the page. | Medium |
 | 6 | API keys | **Escape** does not cancel the "Yes, revoke" / "Yes, rotate" step. | Keyboard users expect Escape to back out of a confirmation. | Medium |
 | 7 | API keys | "Choose at least one permission" does not move focus to the permissions. The name error is not linked to its field (`aria-describedby`). | Screen reader users hear the error with no field to fix. | Medium |
-| 8 | Task page | No skip link: **14 Tab presses** from the top to the first task. | Keyboard users, on every page load. | Medium |
+| 8 | Task page | No skip link: **15 Tab presses** from the top to the first task. | Keyboard users, on every page load. | Medium |
 | 9 | Task page | The page header is inside `<main>`, so the "main content" landmark includes the banner, and the two panels are plain regions. | Screen reader users who jump by landmark. | Low |
 | 10 | Everywhere | The focus ring `#8d7aec` is 3.19:1 to 3.43:1 against the backgrounds. It passes 3:1, but only just. | Low vision users. | Low |
 | 11 | Buttons | Disabled button text is 2.58:1 (opacity .55). WCAG exempts disabled controls. | Nobody, strictly; readability. | Note |
@@ -38,7 +38,7 @@ That is the point of doing the rest by hand: automated checks find roughly a thi
 - **The task list is a real `<ul>`.** Each task is a list item with its title as a heading and its status as text.
 - **Validation errors in the task forms move focus to the field.** The field is marked `aria-invalid`, linked to its error with `aria-describedby`, and cleared as you type. This holds for both New task and Smart Add.
 - **Every focusable element has a visible focus ring** (`:focus-visible`), and the Tab order follows the page.
-- **All text passes AA.** The lowest is body text in muted grey, 6.3:1; the shared page's lowest is 6.46:1.
+- **All text passes AA.** The lowest are placeholders at 4.97:1; muted grey text is 5.57:1 or more; the shared page's lowest is 6.46:1.
 - **The share and import flows already move focus sensibly** (fixed on days 15 and 16).
 - **Filters use `aria-pressed`.**
 
