@@ -24,6 +24,7 @@
   "devDependencies": {
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
-    "autocannon": "^8.0.0"
+    "autocannon": "^8.0.0",
+    "axe-core": "^4.14.1"
   }
 }
